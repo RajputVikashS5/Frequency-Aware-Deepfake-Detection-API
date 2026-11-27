@@ -1,0 +1,37 @@
+task: face_manipulation
+manifest_paths:
+  train: manifests_v2/face_manipulation/train.csv
+  val: manifests_v2/face_manipulation/val.csv
+  test: manifests_v2/face_manipulation/test.csv
+sizes: [224, 384, 448]
+seeds: [1, 2, 3]
+architecture: resnet18
+pretrained: true
+aspect_ratio_policy: shorter_side_center_crop
+batch_sizes:
+  224: 16
+  384: 4
+  448: 2
+batch_size_memory_note: >-
+  Conservative initial batches for the available 6 GB RTX 3050 Laptop GPU;
+  verify peak memory on the target machine before a full run.
+epochs: 20
+early_stopping_patience: 5
+learning_rate: 0.0001
+weight_decay: 0.0001
+num_workers: 0
+threshold_rule: balanced_accuracy
+output_root: size_comparison_runs
+augmentation:
+  jpeg:
+    probability: 0.3
+    quality: [40, 90]
+  downscale_upscale:
+    probability: 0.3
+    scale: [0.5, 0.9]
+  gaussian_blur:
+    probability: 0.2
+    radius: [0.1, 1.0]
+  gaussian_noise:
+    probability: 0.2
+    std: [1.0, 8.0]

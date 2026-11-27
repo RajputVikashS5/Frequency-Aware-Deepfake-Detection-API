@@ -1,17 +1,39 @@
-fastapi==0.115.0
-uvicorn==0.30.6
-pytest==8.3.3
-httpx==0.27.2
-pandas==2.2.3
-numpy==2.1.2
-opencv-python==4.10.0.84
-torch==2.5.1
-torchvision==0.20.1
-scikit-learn==1.5.2
-matplotlib==3.9.2
-Pillow==11.0.0
-PyWavelets==1.7.0
-scipy==1.14.1
-boto3==1.35.99
-python-multipart==0.0.20
+"""Requirements file with all dependencies for hybrid architecture."""
+
+# Existing dependencies
+fastapi==0.109.0
+uvicorn==0.27.0
+pillow==10.1.0
+numpy==1.26.3
+scipy==1.12.0
+torch==2.1.2
+torchvision==0.16.2
+opencv-python==4.9.0.80
+pywt==1.1.1
+pydantic==2.5.3
+pydantic-settings==2.1.0
 slowapi==0.1.9
+requests==2.31.0
+kaggle==2.2.5
+
+# Database & ORM
+sqlalchemy==2.0.23
+psycopg2-binary==2.9.9
+alembic==1.13.0
+
+# Redis Cache
+redis==5.0.1
+
+# S3/Object Storage
+boto3==1.28.85
+botocore==1.31.85
+
+# Logging & Monitoring
+python-json-logger==2.0.7
+
+# Development
+pytest==7.4.3
+pytest-asyncio==0.21.1
+black==23.12.1
+flake8==6.1.0
+mypy==1.7.1

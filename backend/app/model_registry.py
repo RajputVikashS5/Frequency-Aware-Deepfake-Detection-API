@@ -2,26 +2,33 @@
 
 from __future__ import annotations
 
-import io
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 import torch
-from PIL import Image
-
 from .frequency import preprocess_fft
-from .model_inference import InferenceResult, _CIFAKE_RESOLUTION_THRESHOLD, _is_path_within_project
+from .input_contract import InputContract
+from .model_inference import InferenceResult, _is_path_within_project
 from .preprocessing import preprocess_rgb
 
 try:
     from backend.training.fft_baseline import build_fft_model
     from backend.training.fusion_baseline import RGBFFTFusionModel
+    from backend.training.checkpoint_io import load_checkpoint, checkpoint_metadata
 except ModuleNotFoundError:
     from training.fft_baseline import build_fft_model
     from training.fusion_baseline import RGBFFTFusionModel
+    from training.checkpoint_io import load_checkpoint, checkpoint_metadata
+
+
+SUPPORTED_TASKS = ("ai_generated_vs_real", "face_manipulation")
+TASK_LABEL_MAPS = {
+    "ai_generated_vs_real": {"real": 0, "fake": 1},
+    "face_manipulation": {"real": 0, "fake": 1},
+}
 
 
 @dataclass(frozen=True)
@@ -63,7 +70,7 @@ class _CheckpointInference:
         self.threshold = 0.5
         self.temperature = 1.0
         self.uncertainty_band = (0.35, 0.65)
-        self.training_resolution: int | None = None
+        self.input_contract: InputContract | None = None
 
     @property
     def available(self) -> bool:
@@ -92,12 +99,11 @@ class _CheckpointInference:
                 self.checkpoint_path, Path(__file__).resolve().parents[2]
             ):
                 raise ValueError("checkpoint path is outside project directory")
-            payload = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
+            payload = load_checkpoint(self.checkpoint_path)
             if not isinstance(payload, dict) or not isinstance(payload.get("model_state"), dict):
                 raise ValueError("checkpoint has no model_state")
-            config = payload.get("config", {})
-            if not isinstance(config, dict):
-                raise ValueError("checkpoint config is invalid")
+            config = checkpoint_metadata(payload)
+            self.input_contract = InputContract.from_meta(config)
             self.task = str(config.get("task", ""))
             if not self.task:
                 raise ValueError("checkpoint is missing task metadata")
@@ -119,7 +125,6 @@ class _CheckpointInference:
             band = config.get("uncertainty_band", [0.35, 0.65])
             if isinstance(band, (list, tuple)) and len(band) == 2:
                 self.uncertainty_band = (float(band[0]), float(band[1]))
-            self.training_resolution = config.get("training_resolution")
             self._model = self._load_model(payload["model_state"]).to(self.device)
             self._model.eval()
             if not self.model_version:
@@ -134,18 +139,18 @@ class _CheckpointInference:
         real_probability = float(probabilities[0].item())
         fake_probability = float(probabilities[1].item())
         prediction = "likely_manipulated" if fake_probability >= self.threshold else "likely_real"
-        reason = None
-        if self.task == "cifake" and self.training_resolution is not None:
-            with Image.open(io.BytesIO(image_bytes)) as source:
-                short_side = min(source.size)
-            if short_side > _CIFAKE_RESOLUTION_THRESHOLD:
-                prediction = "inconclusive"
-                reason = (
-                    "This CIFAKE checkpoint was trained on 32x32 images; "
-                    "the uploaded image is outside that resolution domain."
-                )
+        from PIL import Image
+        import io
+
+        with Image.open(io.BytesIO(image_bytes)) as source:
+            width, height = source.size
+        warning = self.input_contract.warning(width, height) if self.input_contract else None
+        in_domain = warning is None if self.input_contract else None
+        reason = warning
+        if warning is not None:
+            prediction = "inconclusive"
         low, high = self.uncertainty_band
-        if low <= fake_probability <= high:
+        if warning is None and low <= fake_probability <= high:
             prediction = "inconclusive"
             reason = "The model score is inside its configured uncertainty band."
         return InferenceResult(
@@ -162,6 +167,8 @@ class _CheckpointInference:
             calibrated=self.calibrated,
             calibration_method=self.calibration_method,
             calibration_dataset=self.calibration_dataset,
+            in_domain=in_domain,
+            warning=warning,
         )
 
     def predict(self, image_bytes: bytes) -> InferenceResult:
@@ -180,7 +187,11 @@ class FFTBaselineInference(_CheckpointInference):
         if not self.available or self._model is None:
             raise RuntimeError(self.status_message)
         started = time.perf_counter()
-        tensor = torch.from_numpy(np.ascontiguousarray(preprocess_fft(image_bytes))).unsqueeze(0)
+        tensor = torch.from_numpy(
+            np.ascontiguousarray(
+                preprocess_fft(image_bytes, contract=self.input_contract)
+            )
+        ).unsqueeze(0)
         with torch.inference_mode():
             return self._result(self._model(tensor.to(self.device)), started, image_bytes)
 
@@ -199,8 +210,10 @@ class FusionBaselineInference(_CheckpointInference):
         if not self.available or self._model is None:
             raise RuntimeError(self.status_message)
         started = time.perf_counter()
-        rgb = torch.from_numpy(np.ascontiguousarray(preprocess_rgb(image_bytes))).unsqueeze(0)
-        fft = torch.from_numpy(np.ascontiguousarray(preprocess_fft(image_bytes))).unsqueeze(0)
+        rgb = preprocess_rgb(image_bytes, contract=self.input_contract).unsqueeze(0)
+        fft = torch.from_numpy(
+            np.ascontiguousarray(preprocess_fft(image_bytes, contract=self.input_contract))
+        ).unsqueeze(0)
         with torch.inference_mode():
             return self._result(self._model(rgb.to(self.device), fft.to(self.device)), started, image_bytes)
 
@@ -248,3 +261,146 @@ class ModelRegistry:
             ):
                 results[key] = model.predict(image_bytes)
         return results
+
+
+@dataclass(frozen=True)
+class TaskModelBinding:
+    task: str
+    checkpoint_path: Path
+    input_contract: InputContract
+    label_map: dict[str, int]
+    decision_threshold: float
+    model: Any
+
+
+class TaskModelRegistry:
+    """Resolve one configured checkpoint per independent detection task."""
+
+    def __init__(
+        self,
+        checkpoint_paths: Mapping[str, str | Path | None],
+        *,
+        default_checkpoint_path: str | Path | None,
+        fallback_default_task: str = "face_manipulation",
+    ) -> None:
+        unsupported = set(checkpoint_paths) - set(SUPPORTED_TASKS)
+        if unsupported:
+            raise ValueError(f"Unsupported task mapping(s): {sorted(unsupported)}")
+        if fallback_default_task not in SUPPORTED_TASKS:
+            raise ValueError(
+                f"Unsupported default task {fallback_default_task!r}"
+            )
+        self.checkpoint_paths = {
+            task: self._resolve_path(path)
+            for task, path in checkpoint_paths.items()
+        }
+        self.default_checkpoint_path = self._resolve_path(default_checkpoint_path)
+        self.fallback_default_task = fallback_default_task
+        self._bindings: dict[tuple[str, Path], TaskModelBinding] = {}
+
+    @staticmethod
+    def _resolve_path(path: str | Path | None) -> Path | None:
+        if not path:
+            return None
+        candidate = Path(path).expanduser()
+        return (
+            candidate
+            if candidate.is_absolute()
+            else Path(__file__).resolve().parents[2] / candidate
+        )
+
+    def resolve_task(self, requested_task: str | None) -> str:
+        if requested_task is not None:
+            if requested_task not in SUPPORTED_TASKS:
+                raise ValueError(
+                    f"Unknown task {requested_task!r}; supported tasks: "
+                    f"{', '.join(SUPPORTED_TASKS)}"
+                )
+            return requested_task
+        path = self.default_checkpoint_path
+        if path is not None and path.is_file():
+            metadata = checkpoint_metadata(load_checkpoint(path))
+            task = InputContract.from_meta(metadata).task
+            if task not in SUPPORTED_TASKS:
+                raise ValueError(
+                    f"Default checkpoint {path} declares unsupported task {task!r}"
+                )
+            return task
+        return self.fallback_default_task
+
+    def validate_checkpoint_task(self, requested_task: str) -> bool:
+        """Validate configured checkpoint metadata without constructing a model."""
+        if requested_task not in SUPPORTED_TASKS:
+            raise ValueError(
+                f"Unknown task {requested_task!r}; supported tasks: "
+                f"{', '.join(SUPPORTED_TASKS)}"
+            )
+        path = self.checkpoint_paths.get(requested_task)
+        if path is None or not path.is_file():
+            return False
+        metadata = checkpoint_metadata(load_checkpoint(path))
+        contract = InputContract.from_meta(metadata)
+        if contract.task != requested_task:
+            raise ValueError(
+                f"Checkpoint task mismatch for {path}: requested "
+                f"{requested_task!r}, metadata contains {contract.task!r}"
+            )
+        return True
+
+    def get_binding(
+        self,
+        requested_task: str,
+        *,
+        checkpoint_path: str | Path | None = None,
+    ) -> TaskModelBinding:
+        if requested_task not in SUPPORTED_TASKS:
+            raise ValueError(
+                f"Unknown task {requested_task!r}; supported tasks: "
+                f"{', '.join(SUPPORTED_TASKS)}"
+            )
+        path = self._resolve_path(checkpoint_path) or self.checkpoint_paths.get(
+            requested_task
+        )
+        if path is None:
+            raise FileNotFoundError(
+                f"No checkpoint is configured for task {requested_task!r}"
+            )
+        cache_key = (requested_task, path)
+        if cache_key in self._bindings:
+            return self._bindings[cache_key]
+
+        payload = load_checkpoint(path)
+        metadata = checkpoint_metadata(payload)
+        contract = InputContract.from_meta(metadata)
+        if contract.task != requested_task:
+            raise ValueError(
+                f"Checkpoint task mismatch for {path}: requested "
+                f"{requested_task!r}, metadata contains {contract.task!r}"
+            )
+        label_map = metadata.get("label_map", TASK_LABEL_MAPS[requested_task])
+        if not isinstance(label_map, dict) or set(label_map.values()) != {0, 1}:
+            raise ValueError(
+                f"Checkpoint {path} has an invalid label_map for {requested_task!r}"
+            )
+        threshold = float(metadata.get("threshold", 0.5))
+        if not 0 <= threshold <= 1:
+            raise ValueError(f"Checkpoint {path} has an invalid decision threshold")
+
+        from .model_inference import RGBBaselineInference
+
+        model = RGBBaselineInference(str(path), expected_task=requested_task)
+        if not model.available:
+            raise RuntimeError(
+                f"Unable to load checkpoint for task {requested_task!r}: "
+                f"{model.status_message}"
+            )
+        binding = TaskModelBinding(
+            task=requested_task,
+            checkpoint_path=path,
+            input_contract=contract,
+            label_map=dict(label_map),
+            decision_threshold=threshold,
+            model=model,
+        )
+        self._bindings[cache_key] = binding
+        return binding

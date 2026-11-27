@@ -1,4 +1,4 @@
-"""Environment-backed API and storage configuration."""
+"""Updated config.py with database and storage settings."""
 
 from __future__ import annotations
 
@@ -75,11 +75,14 @@ def _origins() -> list[str]:
 
 @dataclass(frozen=True)
 class Settings:
+    # API limits
     max_upload_bytes: int = int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
     max_image_width: int = int(os.getenv("MAX_IMAGE_WIDTH", "8192"))
     max_image_height: int = int(os.getenv("MAX_IMAGE_HEIGHT", "8192"))
     max_image_pixels: int = int(os.getenv("MAX_IMAGE_PIXELS", str(40_000_000)))
     allowed_frontend_origins: list[str] | None = None
+
+    # R2 Storage (Cloudflare)
     r2_enabled: bool = _bool("R2_ENABLED", False)
     r2_account_id: str = os.getenv("R2_ACCOUNT_ID", "")
     r2_bucket: str = os.getenv("R2_BUCKET", "")
@@ -90,7 +93,8 @@ class Settings:
         "R2_FACEFORENSICSPP_PREFIX", "faceforensics++"
     )
     r2_cifake_prefix: str = os.getenv("R2_CIFAKE_PREFIX", "CIfake")
-    # An empty MODEL_CHECKPOINT_PATH intentionally selects diagnostics-only mode.
+
+    # Model checkpoints
     model_checkpoint_path: str = os.getenv("MODEL_CHECKPOINT_PATH", str(_DEFAULT_MODEL_CHECKPOINT))
     model_version: str = os.getenv("MODEL_VERSION", "")
     ai_rgb_model_checkpoint_path: str = os.getenv(
@@ -112,10 +116,42 @@ class Settings:
     deepfake_fusion_model_checkpoint_path: str = os.getenv(
         "DEEPFAKE_FUSION_MODEL_CHECKPOINT_PATH", ""
     )
+    default_detection_task: str = os.getenv(
+        "DEFAULT_DETECTION_TASK", "face_manipulation"
+    )
+
+    # DATABASE CONFIGURATION
+    database_url: str = os.getenv(
+        "DATABASE_URL",
+        "postgresql://deepfake_user:deepfake_password@localhost:5432/deepfake_detector",
+    )
+    database_pool_size: int = int(os.getenv("DATABASE_POOL_SIZE", "20"))
+    database_max_overflow: int = int(os.getenv("DATABASE_MAX_OVERFLOW", "10"))
+    database_pool_pre_ping: bool = _bool("DATABASE_POOL_PRE_PING", True)
+    database_echo: bool = _bool("DATABASE_ECHO", False)
+    database_pool_recycle: int = int(os.getenv("DATABASE_POOL_RECYCLE", "3600"))
+
+    # REDIS CONFIGURATION
+    redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    redis_cache_ttl: int = int(os.getenv("REDIS_CACHE_TTL", "3600"))
+    redis_max_connections: int = int(os.getenv("REDIS_MAX_CONNECTIONS", "50"))
+
+    # S3/MINIO CONFIGURATION
+    s3_enabled: bool = _bool("S3_ENABLED", True)
+    s3_endpoint_url: str = os.getenv("S3_ENDPOINT_URL", "http://localhost:9000")
+    s3_access_key_id: str = os.getenv("S3_ACCESS_KEY_ID", "minioadmin")
+    s3_secret_access_key: str = os.getenv("S3_SECRET_ACCESS_KEY", "minioadmin")
+    s3_bucket_name: str = os.getenv("S3_BUCKET_NAME", "deepfake-detector")
+    s3_region: str = os.getenv("S3_REGION", "us-east-1")
+
+    # FILE STORAGE CONFIGURATION
+    file_storage_type: str = os.getenv("FILE_STORAGE_TYPE", "hybrid")  # s3, local, hybrid
+    local_storage_path: str = os.getenv("LOCAL_STORAGE_PATH", "./data/uploads")
 
     def __post_init__(self) -> None:
         if self.allowed_frontend_origins is None:
             object.__setattr__(self, "allowed_frontend_origins", _origins())
+
         # Validate numeric limits
         if self.max_upload_bytes <= 0:
             raise ValueError("MAX_UPLOAD_BYTES must be a positive integer")
@@ -123,6 +159,7 @@ class Settings:
             raise ValueError("MAX_IMAGE_WIDTH and MAX_IMAGE_HEIGHT must be positive integers")
         if self.max_image_pixels <= 0:
             raise ValueError("MAX_IMAGE_PIXELS must be a positive integer")
+
         # Validate R2 configuration consistency
         if self.r2_enabled:
             if not self.r2_account_id or not self.r2_bucket:
@@ -131,6 +168,14 @@ class Settings:
                 raise ValueError("R2_ENABLED=true requires R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY")
             if not self.r2_endpoint_url:
                 raise ValueError("R2_ENABLED=true requires R2_ENDPOINT_URL")
+
+        # Validate database URL
+        if not self.database_url:
+            raise ValueError("DATABASE_URL is required")
+
+        # Validate storage configuration
+        if self.file_storage_type not in ("s3", "local", "hybrid"):
+            raise ValueError("FILE_STORAGE_TYPE must be 's3', 'local', or 'hybrid'")
 
 
 settings = Settings()

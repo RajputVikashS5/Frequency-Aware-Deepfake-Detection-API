@@ -11,7 +11,6 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 from PIL import Image, UnidentifiedImageError
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
@@ -20,9 +19,12 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision.models import ResNet18_Weights, resnet18
 
 from backend.app.frequency import preprocess_fft
-from backend.app.preprocessing import Normalization
+from backend.app.input_contract import InputContract
+from backend.app.preprocessing import preprocess_rgb
 from backend.training.rgb_baseline import (
+    DATASET_TO_TASK,
     ManifestRow,
+    SUPPORTED_DETECTION_TASKS,
     TrainingConfig,
     _resolve_path,
     read_manifest,
@@ -33,18 +35,32 @@ from backend.training.rgb_baseline import (
     make_loader,
     json_safe_value,
     apply_training_degradation,
+    resolve_training_task,
 )
+from backend.training.checkpoint_io import load_checkpoint, save_checkpoint
 
 
 class FusionManifestDataset(Dataset[tuple[torch.Tensor, torch.Tensor, int, str, str]]):
     """Create aligned RGB and FFT views from the same source image."""
 
-    def __init__(self, rows: list[ManifestRow], manifest_dir: Path, *, training: bool = False, augment_degradation: bool = False):
+    def __init__(
+        self,
+        rows: list[ManifestRow],
+        manifest_dir: Path,
+        *,
+        training: bool = False,
+        augment_degradation: bool = False,
+        model_input_size: tuple[int, int] = (224, 224),
+        input_contract: InputContract | None = None,
+    ):
         self.rows = rows
         self.manifest_dir = manifest_dir
         self.training = training
         self.augment_degradation = augment_degradation
-        self.normalization = Normalization()
+        self.input_contract = input_contract
+        self.model_input_size = (
+            input_contract.model_input_size if input_contract else model_input_size
+        )
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -56,19 +72,23 @@ class FusionManifestDataset(Dataset[tuple[torch.Tensor, torch.Tensor, int, str, 
             with Image.open(path) as source:
                 image = source.convert("RGB")
             image = apply_training_degradation(image, self.augment_degradation and self.training)
-            image = image.resize((224, 224), Image.Resampling.BILINEAR)
+            image = image.resize(
+                (self.model_input_size[1], self.model_input_size[0]),
+                Image.Resampling.BILINEAR,
+            )
             if self.training and random.random() < 0.5:
                 image = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            rgb_array = np.asarray(image, dtype=np.float32) / 255.0
-            mean = np.asarray(self.normalization.mean, dtype=np.float32)
-            std = np.asarray(self.normalization.std, dtype=np.float32)
-            rgb_array = (rgb_array - mean) / std
-            rgb = torch.from_numpy(np.transpose(rgb_array, (2, 0, 1)).copy()).float()
+            rgb = preprocess_rgb(
+                image,
+                contract=self.input_contract,
+                target_size=self.model_input_size,
+            )
             buffer = io.BytesIO()
             image.save(buffer, format="PNG")
             fft = torch.from_numpy(
                 preprocess_fft(
                     buffer.getvalue(),
+                    target_size=self.model_input_size,
                     normalization="minmax",
                 )
             )
@@ -110,6 +130,12 @@ class RGBFFTFusionModel(nn.Module):
 def train(config: TrainingConfig) -> dict[str, Any]:
     started = time.perf_counter()
     seed_everything(config.seed)
+    input_contract = InputContract.for_training(
+        config.manifest_dir,
+        source_resolution=config.source_resolution,
+        model_input_size=config.model_input_size,
+        task=config.detection_task or DATASET_TO_TASK[config.task],
+    )
     validation = validate_task_manifests(config)
     rows = validation.pop("rows")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -121,6 +147,7 @@ def train(config: TrainingConfig) -> dict[str, Any]:
                 config.manifest_dir,
                 training=name == "train",
                 augment_degradation=config.augment_degradation,
+                input_contract=input_contract,
             ),
             config,
             shuffle=name == "train",
@@ -150,13 +177,21 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         })
         if val_metrics["accuracy"] > best_accuracy:
             best_accuracy = val_metrics["accuracy"]
-            torch.save({
-                "model_state": model.state_dict(),
-                "config": json_safe_config(config, input_contract="aligned-rgb-and-fft-chw-224"),
-                "epoch": epoch,
-                "val_metrics": json_safe_value(val_metrics),
-            }, best_path)
-    checkpoint = torch.load(best_path, map_location=device, weights_only=True)
+            save_checkpoint(
+                best_path,
+                model,
+                {
+                    "config": json_safe_config(
+                        config,
+                        input_contract="aligned-rgb-and-fft-chw",
+                        source_resolution=list(input_contract.source_resolution),
+                        model_input_size=list(input_contract.model_input_size),
+                    ),
+                    "epoch": epoch,
+                    "val_metrics": json_safe_value(val_metrics),
+                },
+            )
+    checkpoint = load_checkpoint(best_path)
     model.load_state_dict(checkpoint["model_state"], strict=True)
     test_metrics = _metrics(model, loaders["test"], device)
     external_metrics = None
@@ -166,7 +201,16 @@ def train(config: TrainingConfig) -> dict[str, Any]:
             "external-test",
             max_records=config.max_records,
         )
-        external_loader = make_loader(FusionManifestDataset(external_rows, config.manifest_dir), config, shuffle=False)
+        external_loader = make_loader(
+            FusionManifestDataset(
+                external_rows,
+                config.manifest_dir,
+                model_input_size=input_contract.model_input_size,
+                input_contract=input_contract,
+            ),
+            config,
+            shuffle=False,
+        )
         external_metrics = _metrics(model, external_loader, device)
     prefix = f"{config.task}-fusion-resnet18"
     (config.output_dir / f"{prefix}-history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
@@ -176,7 +220,7 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         "output_dir": str(config.output_dir),
         "architecture": "two ResNet-18 branches; concatenate 512-d features; Linear(1024, 2)",
         "input_contract": {
-            "rgb": "RGB resize 224x224 with ImageNet normalization",
+            "rgb": f"RGB resize {input_contract.model_input_size} with ImageNet normalization",
             "fft": "same augmented RGB source -> grayscale -> fft2 -> fftshift -> log1p magnitude -> per-image min-max -> ImageNet normalization",
             "augmentation_alignment": "same horizontal flip decision for RGB and FFT views",
         },
@@ -204,7 +248,13 @@ def train(config: TrainingConfig) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--task", choices=("faceforensicspp", "forgerynet", "cifake"), required=True)
+    parser.add_argument(
+        "--task",
+        choices=(*SUPPORTED_DETECTION_TASKS, *DATASET_TO_TASK),
+        required=True,
+        help="Detection task; legacy dataset names remain accepted as aliases",
+    )
+    parser.add_argument("--dataset", choices=tuple(DATASET_TO_TASK))
     parser.add_argument("--manifest-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("experiments/fusion-baseline"))
     parser.add_argument("--epochs", type=int, default=5)
@@ -218,16 +268,29 @@ def main() -> int:
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--source-frame-manifest", type=Path)
     parser.add_argument("--augment-degradation", action="store_true")
+    parser.add_argument("--source-resolution", help="Dataset source dimensions, e.g. 32x32")
+    parser.add_argument("--model-input-size", type=int, default=224)
     args = parser.parse_args()
-    config = TrainingConfig(
-        task=args.task, manifest_dir=args.manifest_dir, output_dir=args.output_dir,
-        epochs=args.epochs, batch_size=args.batch_size, learning_rate=args.learning_rate,
-        weight_decay=args.weight_decay, num_workers=args.num_workers,
-        seed=args.seed, max_records=args.max_records, pretrained=not args.no_pretrained,
-        source_frame_manifest=args.source_frame_manifest,
-        augment_degradation=args.augment_degradation,
-    )
     try:
+        dataset, detection_task = resolve_training_task(args.task, args.dataset)
+        config = TrainingConfig(
+            task=dataset,
+            detection_task=detection_task,
+            manifest_dir=args.manifest_dir,
+            output_dir=args.output_dir,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            learning_rate=args.learning_rate,
+            weight_decay=args.weight_decay,
+            num_workers=args.num_workers,
+            seed=args.seed,
+            max_records=args.max_records,
+            pretrained=not args.no_pretrained,
+            source_frame_manifest=args.source_frame_manifest,
+            augment_degradation=args.augment_degradation,
+            source_resolution=args.source_resolution,
+            model_input_size=args.model_input_size,
+        )
         if args.preflight_only:
             result = validate_task_manifests(config)
             result.pop("rows")

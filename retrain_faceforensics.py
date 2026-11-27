@@ -4,6 +4,7 @@ Retrain FaceForensics++ RGB baseline with proper class balancing.
 """
 
 import argparse
+import csv
 import json
 import os
 import random
@@ -18,6 +19,8 @@ import torch.optim as optim
 from PIL import Image
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from backend.training.manifest import validate_row
+from backend.app.input_contract import InputContract
 from torchvision import transforms
 from torchvision.models import ResNet18_Weights, resnet18
 
@@ -53,6 +56,8 @@ class RetrainConfig:
     pretrained: bool = True
     num_workers: int = 0
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
+    source_resolution: str | None = None
+    model_input_size: int = 224
 
 
 class FaceForensicsDataset(Dataset):
@@ -66,31 +71,23 @@ class FaceForensicsDataset(Dataset):
         if not manifest_path.exists():
             raise FileNotFoundError(f"Manifest not found: {manifest_path}")
 
-        # Read CSV
-        with open(manifest_path, "r") as f:
-            lines = f.readlines()
-
-        # Parse header
-        header = lines[0].strip().split(",")
-        path_idx = header.index("path")
-        label_idx = header.index("label_name") if "label_name" in header else header.index("label")
-
-        # Read samples
-        for line in lines[1:]:
-            parts = line.strip().split(",")
-            if len(parts) > max(path_idx, label_idx):
-                path = Path(parts[path_idx])
-                label_str = parts[label_idx]
-
-                # Convert label to 0/1
-                if label_str.lower() in ["real", "0"]:
-                    label = 0
-                elif label_str.lower() in ["fake", "1"]:
-                    label = 1
+        with manifest_path.open("r", newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            for line_no, row in enumerate(reader, start=2):
+                if "label_name" in row:
+                    validation_row = dict(row)
+                    validation_row["__file__"] = str(manifest_path)
+                    _, label = validate_row(validation_row, line_no)
                 else:
-                    continue
+                    raw_label = str(row.get("label", "")).strip()
+                    label_name = "real" if raw_label == "0" else "fake" if raw_label == "1" else ""
+                    _, label = validate_row({
+                        "__file__": str(manifest_path),
+                        "label_name": label_name,
+                        "label": raw_label,
+                    }, line_no)
 
-                # Resolve path relative to repo root
+                path = Path(row["path"])
                 abs_path = repo_root / path
                 if abs_path.exists():
                     self.samples.append((abs_path, label))
@@ -123,10 +120,10 @@ class FaceForensicsDataset(Dataset):
             return dummy, label, "error"
 
 
-def create_transforms():
+def create_transforms(model_input_size: tuple[int, int]):
     """Create standard transforms for training."""
     return transforms.Compose([
-        transforms.Resize((224, 224)),
+        transforms.Resize(model_input_size),
         transforms.RandomHorizontalFlip(p=0.5),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406],
@@ -235,6 +232,12 @@ def build_model(config: RetrainConfig):
 
 def retrain_faceforensics(config: RetrainConfig):
     """Main retraining function."""
+    input_contract = InputContract.for_training(
+        config.manifest_dir,
+        source_resolution=config.source_resolution,
+        model_input_size=config.model_input_size,
+        task=config.task,
+    )
 
     print("\n" + "="*70)
     print("RETRAINING FACEFORENSICS++ WITH CLASS BALANCING")
@@ -261,7 +264,7 @@ def retrain_faceforensics(config: RetrainConfig):
         print("ERROR: Missing manifest files!")
         return False
 
-    transform = create_transforms()
+    transform = create_transforms(input_contract.model_input_size)
 
     train_dataset = FaceForensicsDataset(train_path, transform)
     val_dataset = FaceForensicsDataset(val_path, transform)
@@ -365,6 +368,8 @@ def retrain_faceforensics(config: RetrainConfig):
             "model_state": best_model_state,
             "config": {
                 "task": config.task,
+                "source_resolution": list(input_contract.source_resolution),
+                "model_input_size": list(input_contract.model_input_size),
                 "manifest_dir": str(config.manifest_dir),
                 "output_dir": str(config.output_dir),
                 "epochs": config.epochs,
@@ -379,7 +384,15 @@ def retrain_faceforensics(config: RetrainConfig):
             "val_metrics": history[best_epoch - 1] if best_epoch > 0 else {},
         }
 
-        torch.save(checkpoint, checkpoint_path)
+        from backend.training.checkpoint_io import save_checkpoint
+        class _StateModel:
+            def state_dict(self):
+                return best_model_state
+        save_checkpoint(checkpoint_path, _StateModel(), {
+            "config": checkpoint["config"],
+            "epoch": checkpoint["epoch"],
+            "val_metrics": checkpoint["val_metrics"],
+        })
         print(f"\nBest model saved to: {checkpoint_path}")
 
     # Evaluate on test set
@@ -442,6 +455,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=16, help="Batch size")
     parser.add_argument("--learning-rate", type=float, default=1e-4, help="Learning rate")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--source-resolution", help="Dataset source dimensions, e.g. 32x32")
+    parser.add_argument("--model-input-size", type=int, default=224)
 
     args = parser.parse_args()
 
@@ -450,6 +465,8 @@ def main():
         batch_size=args.batch_size,
         learning_rate=args.learning_rate,
         seed=args.seed,
+        source_resolution=args.source_resolution,
+        model_input_size=args.model_input_size,
     )
 
     success = retrain_faceforensics(config)

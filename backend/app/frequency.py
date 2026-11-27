@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, UnidentifiedImageError
 
+from .input_contract import DEFAULT_MODEL_INPUT_SIZE, InputContract
+
 
 def fft_log_magnitude(
     image: np.ndarray,
@@ -42,7 +44,8 @@ def fft_log_magnitude(
 def preprocess_fft(
     image: Image.Image | bytes,
     *,
-    target_size: tuple[int, int] = (224, 224),
+    target_size: tuple[int, int] | None = None,
+    contract: InputContract | None = None,
     normalization: str = "minmax",
     global_stats: tuple[float, float] | None = None,
     imagenet_normalize: bool = True,
@@ -55,6 +58,11 @@ def preprocess_fft(
     contract without presenting RGB pixels to the FFT model.
     """
 
+    target_size = (
+        contract.model_input_size
+        if contract is not None
+        else target_size or DEFAULT_MODEL_INPUT_SIZE
+    )
     if len(target_size) != 2 or any(size <= 0 for size in target_size):
         raise ValueError("target_size must contain two positive integers")
     try:

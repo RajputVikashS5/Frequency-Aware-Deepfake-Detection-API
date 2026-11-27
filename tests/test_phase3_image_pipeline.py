@@ -3,6 +3,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 from PIL import Image
 
 from backend.app.dataset import scan_dataset, split_records
@@ -61,8 +62,8 @@ def test_rgb_preprocessing_returns_normalized_chw_224_tensor():
     )
 
     assert output.shape == (3, 224, 224)
-    assert output.dtype == np.float32
-    assert 0 <= output.min() <= output.max() <= 1
+    assert output.dtype == torch.float32
+    assert 0 <= output.min().item() <= output.max().item() <= 1
 
 
 def test_rgb_normalization_is_configurable():
@@ -73,7 +74,7 @@ def test_rgb_normalization_is_configurable():
     )
 
     assert output.shape == (3, 8, 8)
-    assert np.isfinite(output).all()
+    assert torch.isfinite(output).all()
 
 
 def test_fft_shape_and_numerical_stability():

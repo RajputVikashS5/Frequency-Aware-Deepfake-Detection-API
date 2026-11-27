@@ -80,6 +80,7 @@ class AnalysisResponse(BaseModel):
 
     status: str
     inference_available: bool
+    task: str | None = None
     prediction: str | None = None
     score: float | None = None
     real_probability: float | None = None
@@ -89,6 +90,8 @@ class AnalysisResponse(BaseModel):
     checkpoint_task: str | None = None
     label_semantics: str | None = None
     domain_warning: str | None = None
+    in_domain: bool | None = None
+    warning: str | None = None
     processing_time_ms: float | None = None
     message: str
     metadata: DiagnosticMetadata

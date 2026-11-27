@@ -144,8 +144,8 @@ def prepare_dataset(
         "split_seed": seed,
         "split_ratios": {"train": 0.70, "val": 0.15, "test": 0.15},
         "class_counts_per_split": {
-            split: {label: sum(item.label_name == label for item in records)
-                     for label in ("real", "fake")}
+            split: {label: sum(item.label == label for item in records)
+                     for label in (0, 1)}
             for split, records in splits.items()
         },
         "group_counts_per_split": {

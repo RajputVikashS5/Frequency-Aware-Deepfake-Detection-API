@@ -17,6 +17,7 @@ from .config import settings
 from .inventory_faceforensicspp import IMAGE_EXTENSIONS, _list_objects
 from .r2 import R2ArtifactStore
 from .r2_verify import R2VerificationError, dataset_prefixes, validate_configuration
+from backend.training.manifest import validate_row
 
 _IMAGE_SUFFIXES = IMAGE_EXTENSIONS | {".bmp", ".tif", ".tiff"}
 _MANIFEST_NAME = "sample-manifest.json"
@@ -44,6 +45,17 @@ def _read_manifest(root: Path) -> dict[str, Any]:
         raise ValueError(f"Existing manifest is invalid: {path} ({exc})") from exc
     if not isinstance(value, dict) or not isinstance(value.get("objects", []), list):
         raise ValueError(f"Existing manifest has an unsupported format: {path}")
+    for index, item in enumerate(value["objects"], start=1):
+        if isinstance(item, dict) and "label_name" in item:
+            validation_row = dict(item)
+            validation_row["__file__"] = str(path)
+            if "label" not in validation_row:
+                label_name = str(validation_row.get("label_name", "")).strip().lower()
+                validation_row["label"] = (
+                    0 if label_name == "real" else 1 if label_name == "fake" else None
+                )
+                item["label"] = validation_row["label"]
+            validate_row(validation_row, index)
     return value
 
 

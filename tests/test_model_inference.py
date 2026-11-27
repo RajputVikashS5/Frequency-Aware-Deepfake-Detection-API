@@ -1,6 +1,7 @@
 import io
 
 import numpy as np
+import pytest
 import torch
 from PIL import Image
 
@@ -34,7 +35,8 @@ def _write_checkpoint(path, *, task="forgerynet", threshold=0.5, temperature=1.0
                 "threshold": threshold,
                 "temperature": temperature,
                 "uncertainty_band": [0.35, 0.65],
-                "training_resolution": 32,
+                "source_resolution": 32,
+                "model_input_size": 224,
             },
         },
         path,
@@ -63,6 +65,9 @@ def test_cifake_checkpoint_is_inconclusive_for_high_resolution_upload(tmp_path, 
 
     assert result.prediction == "inconclusive"
     assert "32x32" in (result.reason or "")
+    assert "224x224" in (result.reason or "")
+    assert result.in_domain is False
+    assert result.warning == result.reason
 
 
 def test_threshold_and_temperature_are_loaded_from_checkpoint(tmp_path, monkeypatch):
@@ -76,3 +81,25 @@ def test_threshold_and_temperature_are_loaded_from_checkpoint(tmp_path, monkeypa
     assert inference.threshold == 0.99
     assert inference.temperature == 2.0
     assert result.prediction == "likely_real"
+
+
+def test_inference_error_is_logged_and_preserves_cause(caplog):
+    class FailingModel(torch.nn.Module):
+        def forward(self, image):
+            raise ValueError("boom")
+
+    inference = model_inference.RGBBaselineInference("")
+    inference._model = FailingModel()
+
+    with caplog.at_level("ERROR", logger=model_inference.__name__):
+        with pytest.raises(RuntimeError, match="Inference error: boom") as raised:
+            inference.predict(_image_bytes(32))
+
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert str(raised.value.__cause__) == "boom"
+    records = [
+        record for record in caplog.records
+        if record.name == model_inference.__name__ and record.levelname == "ERROR"
+    ]
+    assert len(records) == 1
+    assert records[0].getMessage() == "Inference failed"

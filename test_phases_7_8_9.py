@@ -321,7 +321,7 @@ def main():
    MODEL_VERSION=cifake-rgb-resnet18-v1
 
 2. **Test Evaluation**:
-   python -m backend.training.evaluate --eval-only --model rgb --checkpoint experiments/rgb-baseline/cifake-image-v2/cifake-rgb-resnet18-best.pt --manifest-dir data/metadata/cifake-image-v2
+   python -m backend.training.evaluate --eval-only --model rgb --task ai_generated_vs_real --checkpoint experiments/rgb-baseline/cifake-image-v2/cifake-rgb-resnet18-best.pt --manifest-dir data/metadata/cifake-image-v2
 
 3. **Run API**:
    python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000

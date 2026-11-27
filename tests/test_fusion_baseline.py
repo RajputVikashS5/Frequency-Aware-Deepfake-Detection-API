@@ -94,6 +94,7 @@ def test_fusion_training_smoke_writes_reloadable_checkpoint(tmp_path):
     report = train(TrainingConfig(
         task="cifake", manifest_dir=manifest, output_dir=output,
         epochs=1, batch_size=2, pretrained=False,
+        source_resolution="16x16",
     ))
     checkpoint = Path(report["best_checkpoint"])
     payload = torch.load(checkpoint, map_location="cpu", weights_only=True)

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from backend.training.manifest import LABEL_MAP, validate_row
+
 REQUIRED_COLUMNS = (
     "video_id",
     "video_path",
@@ -59,11 +61,17 @@ class MetadataRecord:
                 f"Row {row_number}: frame_index must be non-negative"
             )
 
-        label = row["label"].strip().lower()
-        if label not in VALID_LABELS:
+        label_name = row["label"].strip().lower()
+        try:
+            label_name, _ = validate_row({
+                "__file__": "<metadata>",
+                "label_name": label_name,
+                "label": LABEL_MAP.get(label_name),
+            }, row_number)
+        except ValueError as exc:
             raise MetadataValidationError(
-                f"Row {row_number}: label must be one of {sorted(VALID_LABELS)}"
-            )
+                f"Row {row_number}: label must be one of {sorted(VALID_LABELS)}: {exc}"
+            ) from exc
 
         split = row["split"].strip().lower()
         if split not in VALID_SPLITS:
@@ -74,7 +82,7 @@ class MetadataRecord:
         return cls(
             video_id=row["video_id"].strip(),
             video_path=row["video_path"].strip(),
-            label=label,
+            label=label_name,
             manipulation_type=row["manipulation_type"].strip(),
             identity_group=row["identity_group"].strip(),
             frame_index=frame_index,

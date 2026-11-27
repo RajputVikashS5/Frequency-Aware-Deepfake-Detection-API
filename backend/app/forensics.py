@@ -34,12 +34,13 @@ def decode_image(file_bytes: bytes) -> np.ndarray:
 
 def detect_and_crop_face(bgr_img: np.ndarray) -> tuple[np.ndarray, bool, Dict[str, int]]:
     """Detect a frontal face and crop with margin for diagnostics."""
+    from .forensics_cache import get_face_cascade
+
     h, w = bgr_img.shape[:2]
     gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
 
-    face_cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-    face_cascade = cv2.CascadeClassifier(face_cascade_path)
-    if face_cascade.empty():
+    face_cascade = get_face_cascade()
+    if face_cascade is None:
         logger.warning("Face cascade could not be loaded; using centre-crop fallback")
         faces = ()
     else:

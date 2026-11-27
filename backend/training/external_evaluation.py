@@ -11,8 +11,6 @@ import io
 import json
 import logging
 import math
-import subprocess
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -36,10 +34,17 @@ from sklearn.metrics import (
 )
 
 from backend.app.frequency import preprocess_fft
+from backend.app.input_contract import InputContract
 from backend.app.preprocessing import preprocess_rgb
 from backend.training.fft_baseline import build_fft_model
 from backend.training.fusion_baseline import RGBFFTFusionModel
+from backend.training.kaggle_datasets import (
+    download_verified_archive_for_slug,
+    safe_extract_zip as _safe_extract_kaggle_zip,
+)
 from backend.training.rgb_baseline import build_model
+from backend.training.checkpoint_io import load_checkpoint
+from backend.training.manifest import validate_row
 
 logger = logging.getLogger(__name__)
 ImageFile.LOAD_TRUNCATED_IMAGES = False
@@ -72,7 +77,7 @@ def _safe_load_checkpoint(path: Path) -> Any:
     if not path.is_file():
         raise FileNotFoundError(f"Checkpoint does not exist: {path}")
     try:
-        return torch.load(path, map_location="cpu", weights_only=True)
+        return load_checkpoint(path)
     except Exception as exc:
         raise ValueError(
             f"Checkpoint is not compatible with safe weights-only loading: {path}. "
@@ -117,6 +122,7 @@ def load_evaluation_model(spec: ModelSpec, device: torch.device) -> LoadedModel:
         class_mapping = _class_mapping(config)
         if class_mapping != {0: 0, 1: 1}:
             return LoadedModel(spec, None, "skipped", "Class order is not real=0/fake=1.", config)
+        input_contract = InputContract.from_meta(config)
         if spec.model_type == "rgb":
             model = build_model(pretrained=False)
         elif spec.model_type == "fft":
@@ -128,8 +134,9 @@ def load_evaluation_model(spec: ModelSpec, device: torch.device) -> LoadedModel:
         model.load_state_dict(state, strict=True)
         model.to(device).eval()
         with torch.inference_mode():
-            rgb = torch.zeros((1, 3, 224, 224), device=device)
-            fft = torch.zeros((1, 3, 224, 224), device=device)
+            input_shape = (1, 3, *input_contract.model_input_size)
+            rgb = torch.zeros(input_shape, device=device)
+            fft = torch.zeros(input_shape, device=device)
             logits = model(rgb) if spec.model_type == "rgb" else (
                 model(fft) if spec.model_type == "fft" else model(rgb, fft)
             )
@@ -142,30 +149,11 @@ def load_evaluation_model(spec: ModelSpec, device: torch.device) -> LoadedModel:
 
 
 def safe_extract_zip(zip_path: Path, destination: Path) -> None:
-    destination.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path) as archive:
-        root = destination.resolve()
-        for member in archive.infolist():
-            target = (destination / member.filename).resolve()
-            if target != root and root not in target.parents:
-                raise ValueError(f"Unsafe ZIP member: {member.filename}")
-        archive.extractall(destination)
+    _safe_extract_kaggle_zip(zip_path, destination)
 
 
 def download_kaggle_dataset(dataset_id: str, destination: Path) -> Path:
-    destination.mkdir(parents=True, exist_ok=True)
-    archives = sorted(destination.glob("*.zip"))
-    if archives:
-        return archives[0]
-    command = ["kaggle", "datasets", "download", "-d", dataset_id, "-p", str(destination)]
-    result = subprocess.run(command, capture_output=True, text=False, check=False)
-    if result.returncode:
-        error = result.stderr.decode(errors="replace")
-        raise RuntimeError(f"Kaggle download failed for {dataset_id}: {error[-1000:]}")
-    archives = sorted(destination.glob("*.zip"))
-    if not archives:
-        raise FileNotFoundError(f"Kaggle returned no archive in {destination}")
-    return archives[0]
+    return download_verified_archive_for_slug(dataset_id, destination)
 
 
 def inspect_dataset(root: Path) -> dict[str, Any]:
@@ -202,13 +190,23 @@ def build_ai_manifest(root: Path, sample_per_class: int | None = None, seed: int
         raise ValueError(f"AI dataset schema changed; expected {required}, got {set(frame.columns)}")
     rows = []
     for _, row in frame.iterrows():
+        try:
+            label = int(row["label"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{csv_path}:line {int(row.name) + 2}: invalid label={row['label']!r}") from exc
+        label_name = "real" if label == 0 else "fake"
+        validate_row({
+            "__file__": str(csv_path),
+            "label_name": label_name,
+            "label": label,
+        }, int(row.name) + 2)
         path = _resolve_path(row["file_name"], csv_path, root)
-        if path is None or int(row["label"]) not in {0, 1}:
+        if path is None:
             continue
         rows.append({
             "path": str(path),
-            "label": int(row["label"]),
-            "label_name": CLASS_NAMES[int(row["label"])],
+            "label": label,
+            "label_name": CLASS_NAMES[label],
             "dataset": "ai_generated",
             "image_id": path.stem,
             "source": "train.csv",
@@ -242,6 +240,14 @@ def build_face_manifest(
     if not required.issubset(frame.columns):
         raise ValueError(f"Face dataset schema changed; expected {required}")
     frame["label"] = frame["label"].astype(str).str.strip().str.upper()
+    for index, raw_label in enumerate(frame["label"], start=2):
+        normalized_name = raw_label.lower()
+        label = 0 if normalized_name == "real" else 1 if normalized_name == "fake" else None
+        validate_row({
+            "__file__": str(csv_path),
+            "label_name": normalized_name,
+            "label": -1 if label is None else label,
+        }, index)
     frame = frame[frame["label"].isin({"REAL", "FAKE"})].copy()
     cache.mkdir(parents=True, exist_ok=True)
     if session is None:
@@ -257,6 +263,13 @@ def build_face_manifest(
         for _, item in candidates.iterrows():
             if valid >= sample_per_class:
                 break
+            normalized_name = label_name.lower()
+            label = 0 if normalized_name == "real" else 1
+            validate_row({
+                "__file__": str(csv_path),
+                "label_name": normalized_name,
+                "label": label,
+            }, int(item.name) + 2)
             destination = cache / f"{label_name.lower()}_{item['image_id']}.jpg"
             try:
                 if not _validate_image(destination):
@@ -292,8 +305,9 @@ def balanced_sample(manifest: pd.DataFrame, sample_per_class: int | None, seed: 
 
 
 class EvaluationDataset(torch.utils.data.Dataset):
-    def __init__(self, manifest: pd.DataFrame):
+    def __init__(self, manifest: pd.DataFrame, input_contract: InputContract):
         self.manifest = manifest.reset_index(drop=True)
+        self.input_contract = input_contract
 
     def __len__(self) -> int:
         return len(self.manifest)
@@ -302,8 +316,8 @@ class EvaluationDataset(torch.utils.data.Dataset):
         row = self.manifest.iloc[index]
         with Image.open(row["path"]) as source:
             image = source.convert("RGB")
-        rgb = torch.from_numpy(preprocess_rgb(image))
-        fft = torch.from_numpy(preprocess_fft(image))
+        rgb = preprocess_rgb(image, contract=self.input_contract)
+        fft = torch.from_numpy(preprocess_fft(image, contract=self.input_contract))
         if not torch.isfinite(rgb).all() or not torch.isfinite(fft).all():
             raise ValueError(f"Non-finite preprocessing result: {row['path']}")
         return {"rgb": rgb, "fft": fft, "label": int(row["label"]), "path": row["path"]}
@@ -312,7 +326,13 @@ class EvaluationDataset(torch.utils.data.Dataset):
 def predict_model(loaded: LoadedModel, manifest: pd.DataFrame, device: torch.device, batch_size: int = 8) -> dict[str, Any]:
     if loaded.model is None:
         raise ValueError(loaded.reason or "Model is unavailable.")
-    loader = torch.utils.data.DataLoader(EvaluationDataset(manifest), batch_size=batch_size, shuffle=False, num_workers=0)
+    input_contract = InputContract.from_meta(loaded.config or {})
+    loader = torch.utils.data.DataLoader(
+        EvaluationDataset(manifest, input_contract),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=0,
+    )
     labels, scores, paths = [], [], []
     with torch.inference_mode():
         for batch in loader:

@@ -48,7 +48,10 @@ class DatasetReport:
         return {
             "valid_images": len(self.records),
             "excluded_images": len(self.exclusions),
-            "class_counts": dict(Counter(record.label_name for record in self.records)),
+            "class_counts": {
+                label: sum(record.label == label for record in self.records)
+                for label in (0, 1)
+            },
             "group_count": len({record.group_id for record in self.records}),
             "duplicate_files": len(self.duplicate_paths),
             "content_duplicates": len(self.content_duplicate_paths),

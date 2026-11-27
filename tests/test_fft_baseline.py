@@ -88,6 +88,7 @@ def test_fft_training_smoke_writes_reloadable_checkpoint(tmp_path):
         epochs=1,
         batch_size=2,
         pretrained=False,
+        source_resolution="16x16",
     ))
 
     checkpoint = Path(report["best_checkpoint"])
