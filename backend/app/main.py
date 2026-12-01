@@ -8,7 +8,9 @@ import time
 import uuid
 import warnings
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
+from typing import Optional
 
 # Ensure repository root is on sys.path so 'backend' package resolves cleanly from any working directory
 _repo_root = str(Path(__file__).resolve().parents[2])
@@ -26,7 +28,7 @@ import cv2
 
 from .config import settings
 from .forensics import analyze_image_bytes
-from .model_inference import RGBBaselineInference
+from .model_inference import InferenceResult, RGBBaselineInference
 from .model_registry import (
     FFTBaselineInference,
     FusionBaselineInference,
@@ -336,6 +338,23 @@ def _task_detection(
     )
 
 
+def _restore_cached_model_results(
+    payload: object,
+) -> Optional[dict[str, InferenceResult]]:
+    if not isinstance(payload, dict):
+        return None
+
+    restored = {}
+    for key, result in payload.items():
+        if not isinstance(key, str) or not isinstance(result, dict):
+            return None
+        try:
+            restored[key] = InferenceResult(**result)
+        except (TypeError, ValueError):
+            return None
+    return restored
+
+
 async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
     # Task 18: Rate limiting check via Redis (with local fallback)
     client_ip = (
@@ -376,16 +395,38 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
     in_domain = warning = None
 
     content_sha256 = diagnostic["metadata"]["sha256"]
+    face_detected = bool(diagnostic["metadata"]["face_detected"])
     primary_model_key = f"rgb:{inference_model.checkpoint_path.stem}" if (inference_model and inference_model.checkpoint_path) else "rgb:default"
     model_version_map = getattr(request.app.state, "model_version_map", {})
     model_version_id = model_version_map.get(primary_model_key, primary_model_key)
 
     cached_inference = result_cache.get(model_version_id, content_sha256)
     if cached_inference is not None:
+        ai_model_results = _restore_cached_model_results(
+            cached_inference.get("ai_model_results")
+            if isinstance(cached_inference, dict)
+            else None
+        )
+        deepfake_model_results = _restore_cached_model_results(
+            cached_inference.get("deepfake_model_results")
+            if isinstance(cached_inference, dict)
+            else None
+        )
+        if (
+            ai_model_results is None
+            or deepfake_model_results is None
+            or "score_type" not in cached_inference
+            or not isinstance(cached_inference.get("message"), str)
+        ):
+            logger.info("Ignoring incomplete cached inference details")
+            cached_inference = None
+
+    if cached_inference is not None:
         prediction = cached_inference.get("prediction")
         score = cached_inference.get("score")
         real_probability = cached_inference.get("real_probability")
         fake_probability = cached_inference.get("fake_probability")
+        score_type = cached_inference.get("score_type")
         model_version = cached_inference.get("model_version")
         checkpoint_task = cached_inference.get("checkpoint_task")
         label_semantics = cached_inference.get("label_semantics")
@@ -395,14 +436,11 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
         processing_time_ms = cached_inference.get("processing_time_ms", 0.0)
         status = "inference_complete"
         inference_available = True
-        ai_model_results = {}
-        deepfake_model_results = {}
         ai_availability = ai_model_registry.availability()
         deepfake_availability = deepfake_model_registry.availability()
-        message = "Loaded cached detection results."
+        message = cached_inference["message"]
     else:
         ai_model_results = ai_model_registry.predict_all(content)
-        face_detected = bool(diagnostic["metadata"]["face_detected"])
         deepfake_input = diagnostic["face_crop_bytes"] if face_detected else None
         deepfake_model_results = (
             deepfake_model_registry.predict_all(deepfake_input)
@@ -449,6 +487,16 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
                     "in_domain": in_domain,
                     "warning": warning,
                     "processing_time_ms": processing_time_ms,
+                    "score_type": score_type,
+                    "message": message,
+                    "ai_model_results": {
+                        key: asdict(model_result)
+                        for key, model_result in ai_model_results.items()
+                    },
+                    "deepfake_model_results": {
+                        key: asdict(model_result)
+                        for key, model_result in deepfake_model_results.items()
+                    },
                 },
             )
         else:
