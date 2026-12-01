@@ -27,7 +27,7 @@ The history endpoints also fail open when the development identity header is abs
 | Migrations | Alembic environment and migrations scoped to the four storage tables | Present, but import/driver issues prevent a successful migration run |
 | Object storage | Async `ObjectStore` interface, local backend, S3-compatible backend, deterministic image/artifact keys, image validation | Implemented as components; not fully connected to analysis/history |
 | R2 | Separate dataset/checkpoint artifact utility with key validation and integrity-verification code | Present; distinct from user-upload storage and not live-verified |
-| Redis | Result cache and sliding-window rate limiter, with local fallbacks | Present; cache response and limiter correctness issues remain |
+| Redis | Result cache and sliding-window rate limiter, with local fallbacks | Cache parity and atomic limiting are implemented; live Redis verification remains pending |
 | History API | List, detail, delete routes with cursor/verdict parameters and audit-read handling | Present, but owner scoping is broken and auth is only a development stub |
 | Retention | Operator-run retention script and database audit entry | Present for metadata rows only; object cleanup is missing |
 | Frontend history | Local history via `localStorage` | Present, but not wired to the server-side history API |
@@ -96,11 +96,11 @@ Analysis deletion and the retention job load Artifact rows and enumerate their k
 
 S3 put/delete logs now emit a short SHA-256 key fingerprint rather than the object key. Upload and cleanup error logs avoid raw object keys as well.
 
-### Cursor pagination can skip records with equal timestamps
+### Cursor pagination handles equal timestamps — fixed
 
-History sorts by `(created_at DESC, id DESC)` at [`backend/app/history_service.py`](backend/app/history_service.py#L86), but applies the next-page cursor only as `created_at < cursor_dt` at line 94. Records sharing the cursor timestamp can be skipped.
+History sorts by `(created_at DESC, id DESC)`. The opaque cursor now encodes both fields and the next-page query applies the matching lexicographic predicate, so records sharing a timestamp are not skipped.
 
-**Fix:** encode both sort fields in the cursor and use a matching lexicographic predicate.
+**Verification:** `tests/test_cursor_pagination.py` pages through five rows with the same timestamp using page size two and asserts that every row appears exactly once.
 
 ### Two storage implementations have different semantics
 
@@ -112,17 +112,25 @@ Choose one storage implementation for each live flow, document whether `hybrid` 
 
 [`backend/app/r2.py`](backend/app/r2.py#L78) explicitly describes a separate artifact store, and its upload method is for explicitly supplied artifacts, not uploaded user images. Its dataset key helper and integrity verification are useful, but they do not complete the analysis upload/history lifecycle. Unit tests passed; the remote R2 endpoint was not contacted.
 
-### Cache hits return inconsistent detailed outputs
+### Cache hits preserve detailed outputs — fixed
 
-On a cache hit, [`backend/app/main.py`](backend/app/main.py#L376) restores top-level prediction fields but sets both model result maps to empty at lines 391-392. The response is still assembled with per-model results and detections, so a response can show a cached top-level verdict alongside empty detailed model/detection output. The cache documentation also describes visualizations as cached, while the written cache payload contains inference fields only.
+Cache entries now include the serialized AI and deepfake model results, score type, and response message. Cache hits restore the full inference results before building model and detection response objects; incomplete entries from the old cache format are treated as misses.
 
-**Fix:** cache the complete response data needed for consistent output, or rerun the inexpensive detail-building work on a hit. Add a cache-hit response parity test.
+**Verification:** `tests/test_cache_parity.py` compares cached and uncached model results, detections, and response fields.
 
 ## Redis and logging findings
 
-- **Limiter retry time is wrong:** [`backend/app/rate_limiter.py`](backend/app/rate_limiter.py#L115) algebraically reduces to zero before `max(..., 1)`, so every Redis rejection reports one second rather than the oldest request's actual remaining time.
-- **Redis limiter check/add is non-atomic:** counting and adding occur in separate pipelines (lines 106-120), so simultaneous requests can exceed the configured limit. The sorted-set member is `str(now_ms)`, so requests in the same millisecond can collide. Use one atomic Lua script or another atomic Redis operation and test against real Redis, including concurrent requests.
-- **Current Redis tests are not a live-service proof:** the isolated Redis-related tests passed, but they use fakes and do not establish atomic Redis behavior or connectivity.
+- **Retry time and atomicity are fixed:** `backend/app/rate_limiter.py` now uses one Lua script to prune, count, reject, and add. Retry-After is calculated from the oldest live request, sorted-set members are unique, and keys expire after the configured window plus a margin.
+- **Redis verification:** fake-backed tests cover retry timing and unique same-millisecond requests. `tests/test_redis_rate_limiting.py` also contains a real-service test that sends 50 concurrent requests and asserts exactly 10 pass and 10 sorted-set entries remain. It was skipped here because no Docker/Podman/nerdctl runtime or `REDIS_TEST_URL` is available; real Redis atomicity is not yet verified in this environment.
+
+To run the integration test against a disposable Redis container in PowerShell:
+
+```powershell
+docker run --rm -d --name deepfake-redis-test -p 6379:6379 redis:7-alpine
+$env:REDIS_TEST_URL = "redis://localhost:6379/15"
+.\.venv\Scripts\python.exe -m pytest tests\test_redis_rate_limiting.py -k real_redis -q
+docker stop deepfake-redis-test
+```
 - **S3 object keys are logged:** [`backend/app/storage/s3_store.py`](backend/app/storage/s3_store.py#L143) logs the key despite the adjacent "never log key content" comment. Keys contain owner/analysis/filename components via [`backend/app/storage/base.py`](backend/app/storage/base.py#L32), which can expose user-related metadata. Log a non-sensitive identifier or a one-way digest instead.
 - **Local fallback is per-process:** the rate limiter's fallback is suitable only for one process and is not shared across replicas. Redis must be available for consistent multi-instance enforcement.
 
@@ -181,8 +189,8 @@ Missing Python packages used for validation were installed into the project `.ve
 4. **Align privileges and model registration:** decide which role owns model-version upserts and make startup and grants agree.
 5. **Make persistence recoverable:** Analysis rows are committed before response and failures are explicit; consider an outbox only if retained uploads need durable retries.
 6. **Complete artifact lifecycle:** persist image metadata and `Artifact` rows, return authorized retrieval URLs, and make deletion/retention clean up objects with retries and consistency guarantees.
-7. **Correct history pagination and cache parity:** use a composite cursor and test that cached and uncached responses have equivalent detailed fields.
-8. **Fix Redis rate limiting:** correct `Retry-After`, make check/add atomic, and add real-Redis and concurrency integration tests.
+7. **Correct history pagination and cache parity:** implemented with composite cursors and cache-hit response parity coverage.
+8. **Fix Redis rate limiting:** Lua atomic check/add and correct Retry-After are implemented; run the documented real-Redis concurrency test before deployment.
 9. **Consolidate configuration and storage:** choose one runtime settings source and one storage abstraction; clarify `hybrid` semantics; repair `.env` parsing, Compose port alignment, and the sample configuration.
 10. **Connect and verify the frontend:** migrate history reads/writes from local storage to the server API, then test upload -> persistence -> history -> artifact retrieval -> delete/retention end to end.
 11. **Run an operational smoke suite:** with PostgreSQL, Redis, and the selected object store running, verify health checks, migrations, authentication, rate limiting, upload persistence, history access, deletion, and retention. Keep R2 verification separate because it is a different storage boundary.
