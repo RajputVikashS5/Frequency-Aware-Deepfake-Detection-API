@@ -19,6 +19,7 @@ from backend.training.kaggle_datasets import (
     inspect_face_metadata,
     safe_extract_zip,
     sha256_url,
+    stage_verified_archive,
     verify_archive_identity,
 )
 
@@ -109,6 +110,27 @@ def test_archive_verification_rejects_member_size_mismatch(tmp_path):
 
     with pytest.raises(KaggleDatasetError, match="do not match"):
         verify_archive_identity(archive, IDENTITY, FILES)
+
+
+def test_stage_verified_archive_reuses_existing_local_zip_without_redownloading(tmp_path):
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source_archive = source_dir / "deepfake-detection-dataset-2026.zip"
+    _write_zip(source_archive, {"FINAL_DATASET.csv": b"data"})
+    (source_dir / "_download_complete.json").write_text(
+        json.dumps({"dataset_id": SLUG}),
+        encoding="utf-8",
+    )
+    destination = tmp_path / "staging" / "archive"
+
+    staged = stage_verified_archive(source_archive, destination, IDENTITY, FILES)
+
+    assert staged.read_bytes() == source_archive.read_bytes()
+    assert source_archive.is_file()
+    assert Path(f"{staged}.kaggle.json").is_file()
+    assert verify_archive_identity(staged, IDENTITY, FILES)["archive_sha256"] == hashlib.sha256(
+        source_archive.read_bytes()
+    ).hexdigest()
 
 
 def test_verified_slug_helper_does_not_reuse_first_unrelated_zip(tmp_path):
@@ -245,6 +267,24 @@ def test_image_download_rejects_non_image_content_type(tmp_path):
             "https://images.unsplash.com/photo-4",
             tmp_path,
             filename_stem="sample-4",
+            session=FakeSession([response]),
+        )
+
+    assert response.closed
+
+
+def test_image_download_reports_http_status_before_html_content_type(tmp_path):
+    response = FakeResponse(
+        403,
+        {"Content-Type": "text/html; charset=UTF-8"},
+        b"forbidden",
+    )
+
+    with pytest.raises(KaggleDatasetError, match="HTTP 403"):
+        download_image_url(
+            "https://api.multiavatar.com/seed",
+            tmp_path,
+            filename_stem="forbidden",
             session=FakeSession([response]),
         )
 

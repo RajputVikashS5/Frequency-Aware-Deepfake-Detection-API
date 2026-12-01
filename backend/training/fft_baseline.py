@@ -35,8 +35,14 @@ from backend.training.rgb_baseline import (
     json_safe_value,
     apply_training_degradation,
     resolve_training_task,
+    load_manifest_provenance,
 )
 from backend.training.checkpoint_io import load_checkpoint, save_checkpoint
+from backend.training.training_runtime import (
+    autocast_context,
+    build_training_controls,
+    optimizer_step,
+)
 
 
 class FFTManifestDataset(Dataset[tuple[torch.Tensor, int, str, str]]):
@@ -121,6 +127,7 @@ def build_fft_model(pretrained: bool) -> tuple[nn.Module, bool]:
 
 
 def train(config: TrainingConfig) -> dict[str, Any]:
+    config = load_manifest_provenance(config)
     started = time.perf_counter()
     seed_everything(config.seed)
     input_contract = InputContract.for_training(
@@ -157,10 +164,20 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         )
         for name, split_rows in rows.items()
     }
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
-    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config.learning_rate,
+        weight_decay=config.weight_decay,
+    )
+    criterion, scheduler, scaler, amp_enabled, class_weights = build_training_controls(
+        config,
+        rows["train"],
+        optimizer,
+        device,
+    )
     config.output_dir.mkdir(parents=True, exist_ok=True)
     best_accuracy = -1.0
+    epochs_without_improvement = 0
     history: list[dict[str, Any]] = []
     best_path = config.output_dir / f"{config.task}-fft-resnet18-best.pt"
     for epoch in range(1, config.epochs + 1):
@@ -168,11 +185,19 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         total_loss = 0.0
         for images, labels, _, _ in loaders["train"]:
             optimizer.zero_grad(set_to_none=True)
-            loss = criterion(model(images.to(device)), labels.to(device))
-            loss.backward()
-            optimizer.step()
+            with autocast_context(device, amp_enabled):
+                loss = criterion(model(images.to(device)), labels.to(device))
+            optimizer_step(
+                loss,
+                model,
+                optimizer,
+                scaler,
+                config.grad_clip_norm,
+            )
             total_loss += float(loss.item()) * len(labels)
         val_metrics = _metrics(model, loaders["val"], device)
+        if scheduler is not None:
+            scheduler.step()
         history.append({
             "epoch": epoch,
             "train_loss": total_loss / len(loaders["train"].dataset),
@@ -180,6 +205,7 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         })
         if val_metrics["accuracy"] > best_accuracy:
             best_accuracy = val_metrics["accuracy"]
+            epochs_without_improvement = 0
             save_checkpoint(
                 best_path,
                 model,
@@ -190,11 +216,25 @@ def train(config: TrainingConfig) -> dict[str, Any]:
                         source_resolution=list(input_contract.source_resolution),
                         model_input_size=list(input_contract.model_input_size),
                         fft_statistics=list(fft_stats) if fft_stats else None,
+                        training_controls={
+                            "class_weights": class_weights,
+                            "amp_enabled": amp_enabled,
+                            "scheduler": "cosine_annealing" if scheduler else None,
+                            "grad_clip_norm": config.grad_clip_norm,
+                            "early_stopping_patience": config.early_stopping_patience,
+                        },
                     ),
                     "epoch": epoch,
                     "val_metrics": json_safe_value(val_metrics),
                 },
             )
+        else:
+            epochs_without_improvement += 1
+        if (
+            config.early_stopping_patience is not None
+            and epochs_without_improvement >= config.early_stopping_patience
+        ):
+            break
     checkpoint = load_checkpoint(best_path)
     model.load_state_dict(checkpoint["model_state"], strict=True)
     test_metrics = _metrics(model, loaders["test"], device)
@@ -233,6 +273,14 @@ def train(config: TrainingConfig) -> dict[str, Any]:
             "model_channels": 3,
             "dtype": "float32",
         },
+        "training_controls": {
+            "class_weights": class_weights,
+            "amp_enabled": amp_enabled,
+            "cosine_annealing": config.cosine_annealing,
+            "grad_clip_norm": config.grad_clip_norm,
+            "early_stopping_patience": config.early_stopping_patience,
+            "class_imbalance": config.class_imbalance,
+        },
     }, indent=2, default=str), encoding="utf-8")
     report = {
         **validation,
@@ -246,6 +294,15 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         "external_test_metrics": external_metrics,
         "runtime_seconds": round(time.perf_counter() - started, 3),
         "comparison_protocol": "same manifest directory, seed, optimizer, split policy, and metric definitions as RGB baseline",
+        "training_controls": {
+            "class_weights": class_weights,
+            "amp_requested": config.amp,
+            "amp_enabled": amp_enabled,
+            "cosine_annealing": config.cosine_annealing,
+            "grad_clip_norm": config.grad_clip_norm,
+            "early_stopping_patience": config.early_stopping_patience,
+            "class_imbalance": config.class_imbalance,
+        },
     }
     (config.output_dir / f"{prefix}-report.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     return report
@@ -266,6 +323,11 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--cosine-annealing", action="store_true")
+    parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--grad-clip-norm", type=float)
+    parser.add_argument("--early-stopping-patience", type=int)
+    parser.add_argument("--class-imbalance", action="store_true")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-records", type=int)
@@ -288,6 +350,11 @@ def main() -> int:
             batch_size=args.batch_size,
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
+            cosine_annealing=args.cosine_annealing,
+            amp=args.amp,
+            grad_clip_norm=args.grad_clip_norm,
+            early_stopping_patience=args.early_stopping_patience,
+            class_imbalance=args.class_imbalance,
             num_workers=args.num_workers,
             fft_norm=args.fft_norm,
             seed=args.seed,

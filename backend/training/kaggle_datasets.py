@@ -13,6 +13,7 @@ import stat
 import uuid
 import zipfile
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -35,6 +36,15 @@ DATASET_SPECS = {
         "title": "AI-Generated Image Detection Dataset",
         "kind": "image_files",
     },
+    "ai_vs_human": {
+        "slug": "alessandrasala79/ai-vs-human-generated-dataset",
+        "title": "AI vs. Human-Generated Images",
+        "kind": "local_image_files",
+        "csv_name": "train.csv",
+        "label_column": "label",
+        "path_column": "file_name",
+        "class_to_idx": {"real": 0, "ai_generated": 1},
+    },
 }
 
 FACE_IMAGE_HOSTS = frozenset(
@@ -55,6 +65,7 @@ IMAGE_CONTENT_TYPES = {
     "image/tiff": (".tif", "TIFF"),
 }
 MAX_IMAGE_BYTES = 25 * 1024 * 1024
+IMAGE_DOWNLOAD_WORKERS = 4
 MAX_ARCHIVE_UNCOMPRESSED_BYTES = 20 * 1024 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 100_000
 ARCHIVE_PROVENANCE_SUFFIX = ".kaggle.json"
@@ -227,12 +238,15 @@ def _file_listing_digest(files: Iterable[KaggleFile]) -> str:
     return hashlib.sha256(serialized).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
+def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+_sha256_file = sha256_file
 
 
 def _archive_marker(archive_path: Path) -> tuple[dict[str, Any] | None, bool]:
@@ -413,6 +427,195 @@ def download_verified_dataset_archive(
     return archive_path
 
 
+def stage_verified_archive(
+    source_archive: str | Path,
+    destination: str | Path,
+    identity: KaggleDatasetIdentity,
+    files: list[KaggleFile],
+) -> Path:
+    """Copy a previously verified archive into staging without downloading it again."""
+
+    source = Path(source_archive)
+    source_verification = verify_archive_identity(source, identity, files)
+    output_dir = Path(destination)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    archive = output_dir / f"{identity.slug.split('/', 1)[1]}.zip"
+    if archive.exists():
+        staged_verification = verify_archive_identity(archive, identity, files)
+        if staged_verification["archive_sha256"] != source_verification["archive_sha256"]:
+            raise KaggleDatasetError(
+                "The staged archive differs from the verified reuse archive."
+            )
+        return archive
+
+    with source.open("rb") as source_handle, archive.open("xb") as target_handle:
+        shutil.copyfileobj(source_handle, target_handle)
+    staged_verification = verify_archive_identity(
+        archive,
+        identity,
+        files,
+        require_provenance=False,
+    )
+    _write_archive_sidecar(archive, staged_verification)
+    return archive
+
+
+_LOCAL_INGEST_SKIP_NAMES = frozenset(
+    {
+        "_download_complete.json",
+        "_kaggle_extraction.json",
+        "_local_ingest.json",
+        "dataset-metadata.json",
+    }
+)
+
+
+def _is_local_ingest_marker(name: str) -> bool:
+    return (
+        name in _LOCAL_INGEST_SKIP_NAMES
+        or name.endswith(".kaggle.json")
+        or name.endswith(".kaggle-partial")
+        or ".part." in name
+    )
+
+
+def ingest_local_source(
+    source_dir: str | Path,
+    dataset_key: str,
+    staging_dir: str | Path,
+    version: str | int,
+    *,
+    verify_only: bool = False,
+    progress_callback: Any | None = None,
+) -> dict[str, Any]:
+    """Copy (never move or delete) files from a local source into the local R2 cache.
+
+    Each file is verified by SHA-256 after the copy; files already present with a
+    matching size and SHA-256 are reused without re-copying. A target that exists
+    with *different* content is refused (no overwrite, matching the R2 store's
+    collision policy). The source directory is only ever read.
+    """
+
+    spec = DATASET_SPECS.get(dataset_key)
+    if spec is None:
+        raise KaggleDatasetError(f"Unknown dataset key: {dataset_key}.")
+
+    source_root = Path(source_dir).resolve()
+    if not source_root.is_dir():
+        raise FileNotFoundError(f"Local source directory does not exist: {source_root}")
+
+    target_root = Path(staging_dir) / dataset_key / f"v{version}"
+    if not verify_only:
+        target_root.mkdir(parents=True, exist_ok=True)
+
+    marker_path = target_root / "_local_ingest.json"
+
+    def iter_source_files():
+        for path in sorted(source_root.rglob("*")):
+            if not path.is_file():
+                continue
+            if _is_local_ingest_marker(path.name):
+                continue
+            yield path, path.relative_to(source_root).as_posix()
+
+    verification: dict[str, Any] = {}
+    copied = reused = 0
+    processed = 0
+    total = sum(1 for _ in iter_source_files())
+    for source_path, relative in iter_source_files():
+        if verify_only:
+            destination = target_root / relative
+            if not destination.is_file():
+                raise KaggleDatasetError(f"verify-only: missing cached file {relative}.")
+            source_sha = _sha256_file(source_path)
+            cached_sha = _sha256_file(destination)
+            if source_sha != cached_sha:
+                raise KaggleDatasetError(
+                    f"verify-only: cached file differs from source: {relative}."
+                )
+            verification[relative] = {
+                "size_bytes": source_path.stat().st_size,
+                "sha256": source_sha,
+                "status": "verified",
+            }
+            continue
+
+        destination = target_root / relative
+        source_sha = _sha256_file(source_path)
+        size_bytes = source_path.stat().st_size
+
+        if destination.is_file():
+            if (
+                destination.stat().st_size == size_bytes
+                and _sha256_file(destination) == source_sha
+            ):
+                verification[relative] = {
+                    "size_bytes": size_bytes,
+                    "sha256": source_sha,
+                    "status": "reused",
+                }
+                reused += 1
+            else:
+                raise KaggleDatasetError(
+                    f"Refusing to overwrite differing cached file: {relative}."
+                )
+        else:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temporary = destination.with_name(
+                f".{destination.name}.{uuid.uuid4().hex}.part"
+            )
+            try:
+                with source_path.open("rb") as source_handle, temporary.open("xb") as target_handle:
+                    shutil.copyfileobj(source_handle, target_handle)
+                if _sha256_file(temporary) != source_sha:
+                    raise KaggleDatasetError(
+                        f"Local copy failed SHA-256 verification: {relative}."
+                    )
+                os.replace(temporary, destination)
+            finally:
+                if temporary.exists():
+                    temporary.unlink()
+            verification[relative] = {
+                "size_bytes": size_bytes,
+                "sha256": source_sha,
+                "status": "copied",
+            }
+            copied += 1
+
+        processed += 1
+        if progress_callback is not None and (
+            processed % 500 == 0 or processed == total
+        ):
+            progress_callback(processed, total)
+
+    if not verify_only:
+        marker_payload = {
+            "dataset_ref": spec["slug"],
+            "dataset_key": dataset_key,
+            "dataset_version": version,
+            "source_root": str(source_root),
+            "file_count": len(verification),
+            "copied": copied,
+            "reused": reused,
+            "files": verification,
+        }
+        marker_tmp = marker_path.with_name(f".{marker_path.name}.tmp")
+        with marker_tmp.open("w", encoding="utf-8") as handle:
+            json.dump(marker_payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+        os.replace(marker_tmp, marker_path)
+    return {
+        "dataset_key": dataset_key,
+        "dataset_ref": spec["slug"],
+        "dataset_version": version,
+        "target_root": str(target_root),
+        "file_count": len(verification),
+        "copied": copied,
+        "reused": reused,
+        "verify_only": verify_only,
+    }
+
+
 def download_verified_archive_for_slug(
     slug: str,
     destination: str | Path,
@@ -579,9 +782,12 @@ def _atomic_json_create(path: Path, payload: dict[str, Any]) -> None:
         handle.write("\n")
 
 
-def _safe_stem(value: str) -> str:
+def safe_stem(value: str) -> str:
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._")
     return stem or "image-sample"
+
+
+_safe_stem = safe_stem
 
 
 def _decode_image(path: Path) -> tuple[str, int, int]:
@@ -749,6 +955,10 @@ def _download_image_url_with_session(
         already_complete = False
         start_offset = 0
         total_size: int | None = None
+        if status not in {200, 206} and not (existing_size and status == 416):
+            raise KaggleDatasetError(
+                f"Image host returned HTTP {status}; expected 200 or resumable 206."
+            )
         if existing_size and status == 416:
             unsatisfied_range = re.fullmatch(
                 r"bytes \*/(\d+)",
@@ -1165,23 +1375,10 @@ def _verified_extraction(
     identity: KaggleDatasetIdentity,
     files: list[KaggleFile],
 ) -> list[Path]:
+    destination = destination.resolve()
     verification = verify_archive_identity(archive, identity, files)
     marker_path = destination / "_kaggle_extraction.json"
     if destination.exists():
-        if not marker_path.is_file():
-            raise KaggleDatasetError(
-                f"Refusing to reuse an unverified extraction directory: {destination}."
-            )
-        try:
-            marker = json.loads(marker_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise KaggleDatasetError("Extraction marker is invalid.") from exc
-        if (
-            marker.get("dataset_ref") != identity.slug
-            or marker.get("archive_sha256") != verification["archive_sha256"]
-            or marker.get("file_listing_sha256") != verification["file_listing_sha256"]
-        ):
-            raise KaggleDatasetError("Existing extraction marker does not match the archive.")
         expected = {item.name: item.size_bytes for item in files}
         actual = {
             path.relative_to(destination).as_posix(): path.stat().st_size
@@ -1189,7 +1386,30 @@ def _verified_extraction(
             if path.is_file() and path != marker_path
         }
         if actual != expected:
-            raise KaggleDatasetError("Existing extraction contents do not match Kaggle's listing.")
+            raise KaggleDatasetError(
+                f"Refusing to reuse an incomplete or unverified extraction directory: {destination}."
+            )
+        if marker_path.is_file():
+            try:
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise KaggleDatasetError("Extraction marker is invalid.") from exc
+            if (
+                marker.get("dataset_ref") != identity.slug
+                or marker.get("archive_sha256") != verification["archive_sha256"]
+                or marker.get("file_listing_sha256") != verification["file_listing_sha256"]
+            ):
+                raise KaggleDatasetError("Existing extraction marker does not match the archive.")
+        else:
+            _write_new_json(
+                marker_path,
+                {
+                    "dataset_ref": identity.slug,
+                    "dataset_version": identity.version,
+                    "archive_sha256": verification["archive_sha256"],
+                    "file_listing_sha256": verification["file_listing_sha256"],
+                },
+            )
         return [
             destination.joinpath(*PurePosixPath(name).parts)
             for name in sorted(expected)
@@ -1221,6 +1441,7 @@ def download_all(
     *,
     staging_dir: str | Path,
     api: Any | None = None,
+    reuse_archive: str | Path | None = None,
 ) -> dict[str, Any]:
     """Download and safely extract a complete dataset; this is never run by --sample."""
 
@@ -1231,7 +1452,15 @@ def download_all(
     )
     version_dir.mkdir(parents=True, exist_ok=True)
     archive_dir = version_dir / "archive"
-    archive = download_verified_dataset_archive(api, identity, files, archive_dir)
+    if reuse_archive is None:
+        archive = download_verified_dataset_archive(api, identity, files, archive_dir)
+    else:
+        archive = stage_verified_archive(
+            reuse_archive,
+            archive_dir,
+            identity,
+            files,
+        )
     extraction_dir = version_dir / "extracted"
     extracted = _verified_extraction(archive, extraction_dir, identity, files)
     spec = DATASET_SPECS[dataset_key]
@@ -1244,27 +1473,96 @@ def download_all(
         downloaded = 0
         reused = 0
         failures: Counter[str] = Counter()
-        for row in records:
+        failed_records: list[dict[str, Any]] = []
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+        progress_path = version_dir / f"download-progress-{run_id}.jsonl"
+
+        def download_record(row: dict[str, str]) -> dict[str, Any]:
+            host = (urlsplit(row["image_url"]).hostname or "").lower()
+            record: dict[str, Any] = {
+                "image_id": row["image_id"],
+                "image_url": row["image_url"],
+                "source_host": host,
+                "source_label": row["label"],
+                "source_numeric_label": int(row["label_numeric"]),
+                "split": row["dataset_split"],
+            }
             try:
                 image_result = download_image_url(
                     row["image_url"],
                     image_dir,
                     filename_stem=row["image_id"],
                 )
-                if image_result["reused"]:
-                    reused += 1
-                else:
-                    downloaded += 1
+                status = "reused" if image_result["reused"] else "downloaded"
+                record.update(
+                    {
+                        "status": status,
+                        "filename": Path(image_result["path"]).name,
+                        "size_bytes": image_result["size_bytes"],
+                        "sha256": image_result["sha256"],
+                        "format": image_result["format"],
+                        "width": image_result["width"],
+                        "height": image_result["height"],
+                    }
+                )
             except (KaggleDatasetError, OSError, requests.RequestException) as exc:
-                failures[type(exc).__name__] += 1
+                record.update(
+                    {
+                        "status": "failed",
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    }
+                )
+            return record
+
+        with progress_path.open("x", encoding="utf-8") as progress_log:
+            with ThreadPoolExecutor(max_workers=IMAGE_DOWNLOAD_WORKERS) as executor:
+                futures = [executor.submit(download_record, row) for row in records]
+                for index, future in enumerate(as_completed(futures), start=1):
+                    record = future.result()
+                    status = record["status"]
+                    if status == "downloaded":
+                        downloaded += 1
+                    elif status == "reused":
+                        reused += 1
+                    elif status == "failed":
+                        failure_type = str(record["error_type"])
+                        failures[failure_type] += 1
+                        failed_records.append(record.copy())
+                    else:
+                        raise KaggleDatasetError(
+                            f"Image downloader returned an unknown status: {status!r}"
+                        )
+                    progress_log.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    progress_log.flush()
+                    if index % 100 == 0 or index == len(records):
+                        print(
+                            f"Dataset A images: {index}/{len(records)} "
+                            f"(downloaded={downloaded}, reused={reused}, failed={sum(failures.values())})",
+                            flush=True,
+                        )
         report: dict[str, Any] = {
             "dataset_identity": asdict(identity),
             "file_listing": inventory,
             "metadata": metadata_summary,
+            "archive": {
+                "path": str(archive),
+                "size_bytes": archive.stat().st_size,
+                "sha256": _sha256_file(archive),
+            },
             "referenced_images_downloaded": downloaded,
             "referenced_images_reused": reused,
             "referenced_image_failures_by_type": dict(failures),
+            "failed_records": failed_records,
+            "progress_log": str(progress_path),
             "source_label_mapping": {"REAL": 1, "FAKE": 0},
+            "normalized_label_mapping": {"REAL": 0, "FAKE": 1},
+            "grouping_metadata": {
+                "source_video_id": "unavailable",
+                "video_id": "unavailable",
+                "identity_id": "unavailable",
+                "stable_source_id": "unavailable",
+            },
             "staging_directory": str(version_dir),
             "inspected_at_utc": datetime.now(timezone.utc).isoformat(),
         }
@@ -1300,13 +1598,68 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=Path("external_datasets/_staging/kaggle"),
     )
+    download_parser.add_argument(
+        "--reuse-archive",
+        type=Path,
+        help="Use an already verified local Kaggle archive instead of downloading it again.",
+    )
+
+    ingest_parser = subparsers.add_parser(
+        "ingest-local",
+        help="Copy files from a local source into the staging/local R2 cache with SHA-256 verification.",
+    )
+    ingest_parser.add_argument(
+        "--local-source",
+        type=Path,
+        required=True,
+        help="Local directory to copy files FROM (read-only; never moved or deleted).",
+    )
+    ingest_parser.add_argument(
+        "--dataset",
+        choices=tuple(DATASET_SPECS),
+        required=True,
+    )
+    ingest_parser.add_argument(
+        "--staging-dir",
+        type=Path,
+        default=Path("external_datasets/_staging/kaggle"),
+    )
+    ingest_parser.add_argument(
+        "--version",
+        default="1",
+        help="Dataset version directory (default: 1).",
+    )
+    ingest_parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Re-verify cached files against the source without copying.",
+    )
     args = parser.parse_args(argv)
+
+    if args.command == "ingest-local":
+        try:
+            report = ingest_local_source(
+                args.local_source,
+                args.dataset,
+                staging_dir=args.staging_dir,
+                version=args.version,
+                verify_only=args.verify_only,
+            )
+        except (KaggleDatasetError, OSError, ValueError) as exc:
+            print(f"Local dataset ingest failed: {exc}")
+            return 1
+        print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+        return 0
 
     try:
         report = (
             download_sample(args.dataset, staging_dir=args.staging_dir)
             if args.sample
-            else download_all(args.dataset, staging_dir=args.staging_dir)
+            else download_all(
+                args.dataset,
+                staging_dir=args.staging_dir,
+                reuse_archive=args.reuse_archive,
+            )
         )
     except (KaggleDatasetError, OSError, ValueError) as exc:
         print(f"Kaggle dataset download failed: {exc}")

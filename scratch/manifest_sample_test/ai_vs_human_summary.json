@@ -1,0 +1,101 @@
+{
+  "report_type": "dataset_manifest_summary",
+  "schema_version": 2,
+  "created_at_utc": "2026-11-27T19:01:52.955714+00:00",
+  "dataset_slug": "alessandrasala79/ai-vs-human-generated-dataset",
+  "dataset_key": "ai_vs_human",
+  "dataset_version": "1",
+  "task": "ai_generated_vs_real",
+  "source_url": "https://www.kaggle.com/datasets/alessandrasala79/ai-vs-human-generated-dataset",
+  "license": "Apache-2.0",
+  "raw_label_values": [
+    "0",
+    "1"
+  ],
+  "raw_label_mapping": {
+    "0": 0,
+    "1": 1
+  },
+  "class_to_idx": {
+    "real": 0,
+    "ai_generated": 1
+  },
+  "schema_label_names": {
+    "0": "real",
+    "1": "fake"
+  },
+  "normalized_label_mapping": {
+    "0": "real",
+    "1": "ai_generated"
+  },
+  "labeled_source_record_count": 256,
+  "valid_decoded_image_count_before_deduplication": 256,
+  "duplicate_excluded_record_count": 0,
+  "manifest_record_count_after_deduplication": 256,
+  "failed_or_missing_record_count": 0,
+  "manifest_split_counts": {
+    "test": 50,
+    "train": 180,
+    "val": 26
+  },
+  "class_counts_by_split": {
+    "train": {
+      "0": 90,
+      "1": 90
+    },
+    "val": {
+      "0": 13,
+      "1": 13
+    },
+    "test": {
+      "0": 25,
+      "1": 25
+    }
+  },
+  "training_ready": true,
+  "dataset_manifest_hash": "4faeb88785310129a4e4e85a2761b072610456f92d4db54917a9215965b6ae7d",
+  "split_manifest_hash": "242ee52d07ecc0076cb653db1e0cbf2121e04818321a62a93a3fb023ca67b54a",
+  "manifest_files": {
+    "combined": "ai_vs_human_manifest.csv",
+    "train": "train.csv",
+    "val": "val.csv",
+    "test": "test.csv"
+  },
+  "dimension_statistics": {
+    "counts": {
+      "496x768": 4,
+      "512x768": 28,
+      "528x768": 2,
+      "576x768": 1,
+      "768x400": 2,
+      "768x416": 3,
+      "768x432": 2,
+      "768x464": 3,
+      "768x480": 2,
+      "768x496": 20,
+      "768x512": 143,
+      "768x528": 3,
+      "768x544": 3,
+      "768x560": 2,
+      "768x576": 14,
+      "768x592": 2,
+      "768x624": 2,
+      "768x688": 2,
+      "768x720": 2,
+      "768x768": 4
+    },
+    "median_width": 768.0,
+    "median_height": 512.0,
+    "reference_resolution": "768x512"
+  },
+  "format_counts": {
+    "JPEG": 256
+  },
+  "validation": {
+    "failed_image_reasons": {},
+    "exact_duplicate_excluded": 0,
+    "near_duplicate_cross_split_candidate_pairs": 0,
+    "near_duplicate_method": "64-bit dHash; Hamming distance <= 4; candidates require manual review and are not automatically excluded.",
+    "near_duplicate_examples": []
+  }
+}

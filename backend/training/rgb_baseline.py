@@ -25,6 +25,11 @@ from torchvision.models import ResNet18_Weights, resnet18
 
 from backend.training.checkpoint_io import load_checkpoint, save_checkpoint
 from backend.training.manifest import validate_row
+from backend.training.training_runtime import (
+    autocast_context,
+    build_training_controls,
+    optimizer_step,
+)
 from backend.app.input_contract import InputContract
 
 # Resolution augmentation imports
@@ -57,6 +62,8 @@ DATASET_TO_TASK = {
     "cifake": "ai_generated_vs_real",
     "faceforensicspp": "face_manipulation",
     "forgerynet": "face_manipulation",
+    "deepfake_2026": "face_manipulation",
+    "ai_vs_human": "ai_generated_vs_real",
 }
 
 
@@ -88,6 +95,17 @@ class TrainingConfig:
     min_resolution: int = 128
     max_resolution: int = 320
     detection_task: str | None = None
+    cosine_annealing: bool = False
+    amp: bool = False
+    grad_clip_norm: float | None = None
+    early_stopping_patience: int | None = None
+    class_imbalance: bool = False
+    dataset_manifest_hash: str | None = None
+    split_manifest_hash: str | None = None
+    class_to_idx: dict[str, int] | None = None
+    source_label_mapping: dict[str, int] | None = None
+    normalized_label_mapping: dict[str, int] | None = None
+    source_resolution_basis: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +146,38 @@ def resolve_training_task(task: str, dataset: str | None = None) -> tuple[str, s
             f"not requested task {detection_task!r}"
         )
     return dataset, detection_task
+
+
+def load_manifest_provenance(config: "TrainingConfig") -> "TrainingConfig":
+    """Populate checkpoint provenance fields from a manifest-dir summary, if present.
+
+    Reads the first ``*_summary.json`` in the manifest directory and fills the
+    currently-empty TrainingConfig provenance fields (``class_to_idx``,
+    ``dataset_manifest_hash``, ``split_manifest_hash``, and the label mappings) so the
+    resulting checkpoint carries full dataset provenance. Fields already set are kept.
+    """
+    import dataclasses
+
+    for candidate in sorted(config.manifest_dir.glob("*_summary.json")):
+        try:
+            summary: dict[str, Any] = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        updates: dict[str, Any] = {}
+        if config.class_to_idx is None and summary.get("class_to_idx"):
+            updates["class_to_idx"] = summary["class_to_idx"]
+        if config.dataset_manifest_hash is None and summary.get("dataset_manifest_hash"):
+            updates["dataset_manifest_hash"] = summary["dataset_manifest_hash"]
+        if config.split_manifest_hash is None and summary.get("split_manifest_hash"):
+            updates["split_manifest_hash"] = summary["split_manifest_hash"]
+        if config.source_label_mapping is None and summary.get("raw_label_mapping"):
+            updates["source_label_mapping"] = summary["raw_label_mapping"]
+        if config.normalized_label_mapping is None and summary.get("normalized_label_mapping"):
+            updates["normalized_label_mapping"] = summary["normalized_label_mapping"]
+        if updates:
+            config = dataclasses.replace(config, **updates)
+        break
+    return config
 
 
 def seed_everything(seed: int) -> None:
@@ -605,6 +655,7 @@ def _metrics(model: nn.Module, loader: DataLoader, device: torch.device) -> dict
 
 
 def train(config: TrainingConfig) -> dict[str, Any]:
+    config = load_manifest_provenance(config)
     seed_everything(config.seed)
     input_contract = InputContract.for_training(
         config.manifest_dir,
@@ -666,10 +717,20 @@ def train(config: TrainingConfig) -> dict[str, Any]:
             external_rows, config.manifest_dir, input_contract=input_contract
         )
         external_loader = make_loader(external_dataset, config, shuffle=False)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay)
-    criterion = nn.CrossEntropyLoss()
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config.learning_rate,
+        weight_decay=config.weight_decay,
+    )
+    criterion, scheduler, scaler, amp_enabled, class_weights = build_training_controls(
+        config,
+        rows["train"],
+        optimizer,
+        device,
+    )
     config.output_dir.mkdir(parents=True, exist_ok=True)
     best_accuracy = -1.0
+    epochs_without_improvement = 0
     history: list[dict[str, float | int]] = []
     best_path = config.output_dir / f"{config.task}-rgb-resnet18-best.pt"
     for epoch in range(1, config.epochs + 1):
@@ -677,16 +738,25 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         total_loss = 0.0
         for images, labels, _, _ in train_loader:
             optimizer.zero_grad(set_to_none=True)
-            logits = model(images.to(device))
-            loss = criterion(logits, labels.to(device))
-            loss.backward()
-            optimizer.step()
+            with autocast_context(device, amp_enabled):
+                logits = model(images.to(device))
+                loss = criterion(logits, labels.to(device))
+            optimizer_step(
+                loss,
+                model,
+                optimizer,
+                scaler,
+                config.grad_clip_norm,
+            )
             total_loss += float(loss.item()) * len(labels)
         val_metrics = _metrics(model, val_loader, device)
+        if scheduler is not None:
+            scheduler.step()
         item = {"epoch": epoch, "train_loss": total_loss / len(train_loader.dataset), **{f"val_{k}": v for k, v in val_metrics.items()}}
         history.append(item)
         if val_metrics["accuracy"] > best_accuracy:
             best_accuracy = val_metrics["accuracy"]
+            epochs_without_improvement = 0
             save_checkpoint(
                 best_path,
                 model,
@@ -695,11 +765,25 @@ def train(config: TrainingConfig) -> dict[str, Any]:
                         config,
                         source_resolution=list(input_contract.source_resolution),
                         model_input_size=list(input_contract.model_input_size),
+                        training_controls={
+                            "class_weights": class_weights,
+                            "amp_enabled": amp_enabled,
+                            "scheduler": "cosine_annealing" if scheduler else None,
+                            "grad_clip_norm": config.grad_clip_norm,
+                            "early_stopping_patience": config.early_stopping_patience,
+                        },
                     ),
                     "epoch": epoch,
                     "val_metrics": json_safe_value(val_metrics),
                 },
             )
+        else:
+            epochs_without_improvement += 1
+        if (
+            config.early_stopping_patience is not None
+            and epochs_without_improvement >= config.early_stopping_patience
+        ):
+            break
     checkpoint = load_checkpoint(best_path)
     model.load_state_dict(checkpoint["model_state"])
     test_metrics = _metrics(model, test_loader, device)
@@ -711,6 +795,13 @@ def train(config: TrainingConfig) -> dict[str, Any]:
                     config,
                     source_resolution=list(input_contract.source_resolution),
                     model_input_size=list(input_contract.model_input_size),
+                    training_controls={
+                        "class_weights": class_weights,
+                        "amp_enabled": amp_enabled,
+                        "scheduler": "cosine_annealing" if scheduler else None,
+                        "grad_clip_norm": config.grad_clip_norm,
+                        "early_stopping_patience": config.early_stopping_patience,
+                    },
                 ),
             },
             indent=2,
@@ -725,6 +816,15 @@ def train(config: TrainingConfig) -> dict[str, Any]:
         "best_checkpoint": str(best_path), "best_epoch": checkpoint["epoch"],
         "best_validation_metrics": checkpoint["val_metrics"], "test_metrics": test_metrics,
         "external_test_metrics": _metrics(model, external_loader, device) if external_loader else None,
+        "training_controls": {
+            "class_weights": class_weights,
+            "amp_requested": config.amp,
+            "amp_enabled": amp_enabled,
+            "cosine_annealing": config.cosine_annealing,
+            "grad_clip_norm": config.grad_clip_norm,
+            "early_stopping_patience": config.early_stopping_patience,
+            "class_imbalance": config.class_imbalance,
+        },
     }
     (config.output_dir / f"{config.task}-rgb-resnet18-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
@@ -749,6 +849,11 @@ def main() -> int:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--cosine-annealing", action="store_true")
+    parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--grad-clip-norm", type=float)
+    parser.add_argument("--early-stopping-patience", type=int)
+    parser.add_argument("--class-imbalance", action="store_true")
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-records", type=int)
@@ -775,6 +880,11 @@ def main() -> int:
             batch_size=args.batch_size,
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
+            cosine_annealing=args.cosine_annealing,
+            amp=args.amp,
+            grad_clip_norm=args.grad_clip_norm,
+            early_stopping_patience=args.early_stopping_patience,
+            class_imbalance=args.class_imbalance,
             num_workers=args.num_workers,
             seed=args.seed,
             max_records=args.max_records,

@@ -1,0 +1,19 @@
+{
+  "name": "AI vs. Human-Generated Images",
+  "version": "1",
+  "dataset": "ai_vs_human",
+  "dataset_slug": "alessandrasala79/ai-vs-human-generated-dataset",
+  "external_evaluation_only": false,
+  "source_resolution": "768x512",
+  "grouping_strategy": "one group per image (md5 image id)",
+  "known_limitations": [
+    "No generator/prompt/identity metadata is published; each image is its own group.",
+    "Near-duplicate cross-split candidates are reported for manual review, not auto-removed."
+  ],
+  "split_seed": 42,
+  "split_ratios": {
+    "train": 0.7,
+    "val": 0.1,
+    "test": 0.2
+  }
+}

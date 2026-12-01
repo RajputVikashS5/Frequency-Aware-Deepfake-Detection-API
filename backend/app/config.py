@@ -147,6 +147,9 @@ class Settings:
     # FILE STORAGE CONFIGURATION
     file_storage_type: str = os.getenv("FILE_STORAGE_TYPE", "hybrid")  # s3, local, hybrid
     local_storage_path: str = os.getenv("LOCAL_STORAGE_PATH", "./data/uploads")
+    persistence_enabled: bool = _bool("PERSISTENCE_ENABLED", False)
+    retain_uploads_default: bool = _bool("RETAIN_UPLOADS_DEFAULT", False)
+    metadata_retention_days: int = int(os.getenv("METADATA_RETENTION_DAYS", "30"))
 
     def __post_init__(self) -> None:
         if self.allowed_frontend_origins is None:

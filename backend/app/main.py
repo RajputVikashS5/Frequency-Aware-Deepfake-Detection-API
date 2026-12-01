@@ -1,10 +1,13 @@
+import asyncio
 import io
 import logging
 import os
 import re
 import sys
 import time
+import uuid
 import warnings
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 # Ensure repository root is on sys.path so 'backend' package resolves cleanly from any working directory
@@ -24,7 +27,12 @@ import cv2
 from .config import settings
 from .forensics import analyze_image_bytes
 from .model_inference import RGBBaselineInference
-from .model_registry import FFTBaselineInference, FusionBaselineInference, ModelRegistry
+from .model_registry import (
+    FFTBaselineInference,
+    FusionBaselineInference,
+    ModelRegistry,
+    TaskModelRegistry,
+)
 from .schemas import (
     AnalysisResponse,
     ErrorResponse,
@@ -33,15 +41,36 @@ from .schemas import (
     ModelResultResponse,
     TaskDetectionResponse,
 )
+from .storage.image_info import (
+    ALLOWED_CONTENT_TYPES,
+    ImageValidationError,
+    inspect_image,
+)
+from .logging_utils import install_secret_redaction
+from .persistence_service import (
+    CheckpointLoadError,
+    ModelVersionNotRegisteredError,
+    load_model_versions,
+    persist_analysis,
+    spawn_retained_upload,
+)
+from .routes.analyses import router as analyses_router
+
+# Install the secret-redaction log filter on the root logger at startup so no
+# presigned URL, AWS signature/credential/token, or DB user:password leaks
+# into logs. Idempotent; safe to call more than once.
+install_secret_redaction()
 
 logger = logging.getLogger(__name__)
 
-ALLOWED_CONTENT_TYPES = {
-    "image/jpeg": {"JPEG"},
-    "image/png": {"PNG"},
-    "image/webp": {"WEBP"},
-    "image/bmp": {"BMP"},
-}
+
+def _validate_image(data: bytes, content_type: str) -> tuple[int, int, str]:
+    # Single source of truth for image validation: the shared storage layer.
+    try:
+        return inspect_image(data, content_type, settings)
+    except ImageValidationError as exc:
+        logger.info("Rejected image upload: %s", exc.detail)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 # Sanitize filename: remove path components and keep only safe filename characters
 _FILENAME_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9._-]")
@@ -58,15 +87,63 @@ def _sanitize_filename(filename: str) -> str:
         return "uploaded_image"
     return safe
 
+# ---------------------------------------------------------------------------
+# Lifespan: load owner-registered model versions (Task 16)
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan.
+
+    On startup, when ``persistence_enabled`` is True, loads every configured
+    checkpoint's already-registered ID from ``model_versions`` using the
+    read-only app role. Missing registrations or unsafe checkpoints abort
+    startup.
+
+    On shutdown the database engine is disposed.
+    """
+    app.state.model_version_map: dict[str, str] = {}
+
+    if getattr(settings, "persistence_enabled", False):
+        from .db.session import dispose_engine
+
+        try:
+            # ai_model_registry and deepfake_model_registry are module-level
+            # names defined later in this file; Python resolves them at
+            # call time, so the forward reference is safe.
+            app.state.model_version_map = await load_model_versions(
+                [ai_model_registry, deepfake_model_registry]
+            )
+            logger.info("Owner-registered model versions loaded successfully")
+        except (CheckpointLoadError, ModelVersionNotRegisteredError) as exc:
+            logger.critical("Application startup aborted: %s", exc)
+            raise
+
+    yield
+
+    # Shutdown: dispose the async engine cleanly
+    if getattr(settings, "persistence_enabled", False):
+        from .db.session import dispose_engine
+        await dispose_engine()
+        logger.info("Async database engine disposed")
+
+
 app = FastAPI(
     title="SpectraGuard: Frequency-Aware Image Deepfake Detection API",
     version="1.0.0",
     description="Frequency-aware image deepfake detection API with diagnostic spatial, Fourier, and wavelet analysis.",
+    lifespan=lifespan,
 )
-# Rate limiting setup
 limiter = Limiter(key_func=get_remote_address)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+from .rate_limiter import RateLimiter
+from .result_cache import ResultCache
+
+# Rate limiting and cache instances (Task 18)
+rate_limiter = RateLimiter()
+result_cache = ResultCache()
 
 # Phase 9: Load verified model checkpoint if configured
 inference_model = (
@@ -106,6 +183,16 @@ deepfake_model_registry = ModelRegistry(
     expected_tasks={"faceforensicspp", "forgerynet"},
 )
 
+# Phase 12: Task registry maps each task to its checkpoint, contract, label map and threshold
+task_model_registry = TaskModelRegistry(
+    checkpoint_paths={
+        "ai_generated_vs_real": settings.ai_rgb_model_checkpoint_path,
+        "face_manipulation": settings.deepfake_rgb_model_checkpoint_path,
+    },
+    default_checkpoint_path=None,
+    fallback_default_task="face_manipulation",
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.allowed_frontend_origins,
@@ -115,6 +202,10 @@ app.add_middleware(
     # Security: warn about dangerous origins
     # "null" origin comes from file:// URLs - avoid in production
 )
+
+
+# Include history routes (Task 17)
+app.include_router(analyses_router)
 
 
 @app.middleware("http")
@@ -158,46 +249,6 @@ def health() -> HealthResponse:
         version="1.0.0",
         inference_available=inference_model.available,
     )
-
-
-def _validate_image(data: bytes, content_type: str) -> tuple[int, int, str]:
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(data) > settings.max_upload_bytes:
-        raise HTTPException(status_code=413, detail="Uploaded file exceeds the configured size limit.")
-    # Validate content_type format to prevent header injection / DoS
-    if not content_type or not isinstance(content_type, str) or len(content_type) > 128:
-        raise HTTPException(status_code=415, detail="Invalid content type header.")
-    content_type = content_type.strip().lower()
-    if content_type not in ALLOWED_CONTENT_TYPES:
-        raise HTTPException(status_code=415, detail="Unsupported content type. Use JPEG, PNG, WEBP, or BMP.")
-
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            warnings.simplefilter("error", Image.DecompressionBombError)
-            with Image.open(io.BytesIO(data)) as image:
-                image.verify()
-            with Image.open(io.BytesIO(data)) as image:
-                image_format = image.format
-                width, height = image.size
-    except (
-        OSError,
-        UnidentifiedImageError,
-        ValueError,
-        Image.DecompressionBombWarning,
-        Image.DecompressionBombError,
-    ) as exc:
-        logger.info("Rejected invalid image upload: %s", type(exc).__name__)
-        raise HTTPException(status_code=400, detail="Invalid or corrupt image.") from exc
-
-    if image_format not in ALLOWED_CONTENT_TYPES[content_type]:
-        raise HTTPException(status_code=415, detail="Image content does not match the declared content type.")
-    if width > settings.max_image_width or height > settings.max_image_height:
-        raise HTTPException(status_code=413, detail="Image dimensions exceed the configured limit.")
-    if width * height > settings.max_image_pixels:
-        raise HTTPException(status_code=413, detail="Image pixel count exceeds the configured limit.")
-    return width, height, image_format
 
 
 def _model_response(
@@ -285,66 +336,138 @@ def _task_detection(
     )
 
 
-async def _analyze(file: UploadFile) -> AnalysisResponse:
+async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
+    # Task 18: Rate limiting check via Redis (with local fallback)
+    client_ip = (
+        request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+        or (request.client.host if request.client else "127.0.0.1")
+    )
+    allowed, retry_after = rate_limiter.allow(client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file selected.")
     content = await file.read(settings.max_upload_bytes + 1)
-    _validate_image(content, file.content_type or "")
+    input_width, input_height, _ = _validate_image(content, file.content_type or "")
+    input_content_type = (file.content_type or "").strip().lower()
     try:
         diagnostic = analyze_image_bytes(content, _sanitize_filename(file.filename))
     except (OSError, ValueError, UnidentifiedImageError, cv2.error) as exc:
         logger.info("Image analysis failed: %s", type(exc).__name__)
         raise HTTPException(status_code=400, detail="Unable to analyze image.") from exc
 
-    # Phase 9: Real model inference integration
+    # Phase 12: Resolve the task via the task registry.
+    requested_task = request.query_params.get("task") if request else None
+    try:
+        resolved_task = task_model_registry.resolve_task(requested_task)
+        task_model_registry.validate_checkpoint_task(resolved_task)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Phase 9 & Task 18: Result cache lookup or real inference
     prediction = score = real_probability = fake_probability = model_version = score_type = None
     checkpoint_task = label_semantics = domain_warning = None
     processing_time_ms = None
-    ai_model_results = ai_model_registry.predict_all(content)
-    face_detected = bool(diagnostic["metadata"]["face_detected"])
-    deepfake_input = diagnostic["face_crop_bytes"] if face_detected else None
-    deepfake_model_results = (
-        deepfake_model_registry.predict_all(deepfake_input)
-        if deepfake_input is not None
-        else {}
-    )
-    inference_available = inference_model.available
-    ai_availability = ai_model_registry.availability()
-    deepfake_availability = deepfake_model_registry.availability()
+    in_domain = warning = None
 
-    result = deepfake_model_results.get("rgb")
-    if result is not None:
-        checkpoint_task = result.task
-        label_semantics = result.label_semantics
-        score_type = result.score_type
-        prediction = result.prediction
-        score = result.score
-        real_probability = result.real_probability
-        fake_probability = result.fake_probability
-        model_version = result.model_version
-        processing_time_ms = result.processing_time_ms
+    content_sha256 = diagnostic["metadata"]["sha256"]
+    primary_model_key = f"rgb:{inference_model.checkpoint_path.stem}" if (inference_model and inference_model.checkpoint_path) else "rgb:default"
+    model_version_map = getattr(request.app.state, "model_version_map", {})
+    model_version_id = model_version_map.get(primary_model_key, primary_model_key)
+
+    cached_inference = result_cache.get(model_version_id, content_sha256)
+    if cached_inference is not None:
+        prediction = cached_inference.get("prediction")
+        score = cached_inference.get("score")
+        real_probability = cached_inference.get("real_probability")
+        fake_probability = cached_inference.get("fake_probability")
+        model_version = cached_inference.get("model_version")
+        checkpoint_task = cached_inference.get("checkpoint_task")
+        label_semantics = cached_inference.get("label_semantics")
+        domain_warning = cached_inference.get("domain_warning")
+        in_domain = cached_inference.get("in_domain")
+        warning = cached_inference.get("warning")
+        processing_time_ms = cached_inference.get("processing_time_ms", 0.0)
         status = "inference_complete"
-        domain_warning = result.reason
-        if result.prediction == "inconclusive":
-            message = domain_warning or "The model could not make a confident in-domain classification."
-        else:
-            message = "Separate AI-generated and deepfake detection tasks completed."
+        inference_available = True
+        ai_model_results = {}
+        deepfake_model_results = {}
+        ai_availability = ai_model_registry.availability()
+        deepfake_availability = deepfake_model_registry.availability()
+        message = "Loaded cached detection results."
     else:
-        checkpoint_task = inference_model.task or None
-        label_semantics = inference_model.label_semantics or None
-        model_version = inference_model.model_version or None
-        score_type = None
-        domain_warning = (
-            "No face was detected; the face manipulation checkpoint was not applicable."
-            if inference_available
-            else None
+        ai_model_results = ai_model_registry.predict_all(content)
+        face_detected = bool(diagnostic["metadata"]["face_detected"])
+        deepfake_input = diagnostic["face_crop_bytes"] if face_detected else None
+        deepfake_model_results = (
+            deepfake_model_registry.predict_all(deepfake_input)
+            if deepfake_input is not None
+            else {}
         )
-        status = "inference_complete" if inference_available else "diagnostic_complete"
-        message = (
-            "Diagnostic FFT, DWT, ELA, and face-crop outputs are available. "
-            f"No applicable face model result is available ({inference_model.status_message}). "
-            "These diagnostics are not a deepfake classification."
-        )
+        inference_available = inference_model.available
+        ai_availability = ai_model_registry.availability()
+        deepfake_availability = deepfake_model_registry.availability()
+
+        result = deepfake_model_results.get("rgb")
+        if result is not None:
+            checkpoint_task = result.task
+            label_semantics = result.label_semantics
+            score_type = result.score_type
+            prediction = result.prediction
+            score = result.score
+            real_probability = result.real_probability
+            fake_probability = result.fake_probability
+            model_version = result.model_version
+            in_domain = result.in_domain
+            warning = result.warning
+            processing_time_ms = result.processing_time_ms
+            status = "inference_complete"
+            domain_warning = result.reason
+            if result.prediction == "inconclusive":
+                message = domain_warning or "The model could not make a confident in-domain classification."
+            else:
+                message = "Separate AI-generated and deepfake detection tasks completed."
+
+            # Cache the successful inference result
+            result_cache.set(
+                model_version_id,
+                content_sha256,
+                {
+                    "prediction": prediction,
+                    "score": score,
+                    "real_probability": real_probability,
+                    "fake_probability": fake_probability,
+                    "model_version": model_version,
+                    "checkpoint_task": checkpoint_task,
+                    "label_semantics": label_semantics,
+                    "domain_warning": domain_warning,
+                    "in_domain": in_domain,
+                    "warning": warning,
+                    "processing_time_ms": processing_time_ms,
+                },
+            )
+        else:
+            # When the model is unavailable, model_version must be None (not an unloaded checkpoint path).
+            checkpoint_task = inference_model.task or None
+            label_semantics = inference_model.label_semantics or None
+            model_version = inference_model.model_version if inference_available else None
+            score_type = None
+            domain_warning = (
+                "No face was detected; the face manipulation checkpoint was not applicable."
+                if inference_available
+                else None
+            )
+            status = "inference_complete" if inference_available else "diagnostic_complete"
+            message = (
+                "Diagnostic FFT, DWT, ELA, and face-crop outputs are available. "
+                f"No applicable face model result is available ({inference_model.status_message}). "
+                "These diagnostics are not a classification."
+            )
 
     ai_detection = _task_detection(
         "ai_generated_vs_real",
@@ -380,9 +503,16 @@ async def _analyze(file: UploadFile) -> AnalysisResponse:
     else:
         verdict_state = "LIKELY REAL"
 
-    return AnalysisResponse(
+    # Phase 16: only expose an analysis ID after its database row commits.
+    persistence_enabled = getattr(settings, "persistence_enabled", False)
+    analysis_id = str(uuid.uuid4()) if persistence_enabled else None
+
+    response = AnalysisResponse(
+        id=analysis_id,
+        persisted=False,
         status=status,
         inference_available=inference_available,
+        task=resolved_task,
         prediction=prediction,
         score=score,
         real_probability=real_probability,
@@ -392,6 +522,8 @@ async def _analyze(file: UploadFile) -> AnalysisResponse:
         checkpoint_task=checkpoint_task,
         label_semantics=label_semantics,
         domain_warning=domain_warning,
+        in_domain=in_domain,
+        warning=warning,
         processing_time_ms=processing_time_ms,
         message=message,
         metadata=diagnostic["metadata"],
@@ -433,11 +565,41 @@ async def _analyze(file: UploadFile) -> AnalysisResponse:
         },
     )
 
+    # Commit the history row before returning. Image retention remains a
+    # separate best-effort task so an object-store outage cannot undo the row.
+    if persistence_enabled and analysis_id:
+        owner_id = request.headers.get("X-Owner-Id") or None
+        model_version_map = getattr(request.app.state, "model_version_map", {})
+        response.persisted = await persist_analysis(
+            analysis_id=analysis_id,
+            response=response,
+            model_version_map=model_version_map,
+            owner_id=owner_id,
+            content_type=input_content_type,
+            width=input_width,
+            height=input_height,
+            content_bytes=content,
+            settings=settings,
+        )
+        if response.persisted:
+            spawn_retained_upload(
+                analysis_id=analysis_id,
+                filename=response.metadata.filename,
+                content_bytes=content,
+                content_type=input_content_type,
+                settings=settings,
+                owner_id=owner_id,
+            )
+        else:
+            response.id = None
+
+    return response
+
 
 @app.post("/api/v1/analyze", response_model=AnalysisResponse)
 @limiter.limit("10/minute")  # 10 uploads per minute per IP
 async def analyze_image(request: Request, file: UploadFile = File(...)) -> AnalysisResponse:
-    return await _analyze(file)
+    return await _analyze(file, request)
 
 
 @app.post(
@@ -449,4 +611,4 @@ async def analyze_image(request: Request, file: UploadFile = File(...)) -> Analy
 async def predict_compatibility(request: Request, file: UploadFile = File(...)) -> AnalysisResponse:
     """Deprecated compatibility alias for /api/v1/analyze."""
 
-    return await _analyze(file)
+    return await _analyze(file, request)

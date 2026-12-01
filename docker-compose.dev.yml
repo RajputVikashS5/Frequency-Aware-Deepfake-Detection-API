@@ -1,0 +1,122 @@
+# =============================================================================
+# docker-compose.dev.yml  —  LOCAL OFFLINE DEVELOPMENT ONLY
+# =============================================================================
+# This stack is for local offline development on a machine with Docker.
+# Production and staging use MANAGED services (managed PostgreSQL,
+# S3-compatible object storage, possibly managed Redis) with credentials
+# injected at container start via the platform's secret manager. Do NOT use
+# this file outside of local development.
+#
+# Contents: PostgreSQL + MinIO only. There is intentionally no Redis service;
+# Redis arrives later (Task 18).
+#
+# Port policy: the legacy docker-compose.yml already binds 5432 (postgres),
+# 9000/9001 (minio) and 6379 (redis). To allow BOTH stacks to run at the
+# same time, this file uses distinct HOST ports:
+#   postgres  5433 -> 5432
+#   minio      9100 -> 9000   (S3 API)
+#   minio      9101 -> 9001   (console)
+# Container names and volumes are also distinct from the legacy stack.
+#
+# Usage (local only):
+#   docker compose -f docker-compose.dev.yml up -d postgres minio minio-init
+#   docker compose -f docker-compose.dev.yml ps          # wait for healthy
+# Migrations are applied from the host (see docs/cloud_configuration.md); the
+# "migrate" service below is an optional in-container alternative.
+
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: deepfake_postgres_dev
+    environment:
+      POSTGRES_USER: ${DB_USER:-deepfake_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-deepfake_password}
+      POSTGRES_DB: ${DB_NAME:-deepfake_detector}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-deepfake_user} -d ${DB_NAME:-deepfake_detector}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - dev_network
+
+  minio:
+    image: minio/minio:latest
+    container_name: deepfake_minio_dev
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9100:9000"
+      - "9101:9001"
+    volumes:
+      - minio_dev_data:/minio_data
+    command: server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - dev_network
+
+  # One-shot bucket bootstrap.
+  minio-init:
+    image: minio/mc:latest
+    container_name: deepfake_minio_init_dev
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      /usr/bin/mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin} &&
+      /usr/bin/mc mb -p local/deepfake-detector &&
+      exit 0;
+      "
+    networks:
+      - dev_network
+
+  # Optional in-container migration runner. The host-based flow is:
+  #   cd backend && alembic upgrade head
+  # (with DATABASE_URL exported). This service mirrors that inside Docker:
+  #   docker compose -f docker-compose.dev.yml --profile tools run --rm migrate
+  migrate:
+    image: python:3.11-slim
+    container_name: deepfake_migrate_dev
+    working_dir: /srv/backend
+    profiles: ["tools"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./backend:/srv/backend:ro
+      - ./requirements.txt:/srv/requirements.txt:ro
+    environment:
+      APP_ENV: dev
+      # Inside the compose network the postgres service is reachable on
+      # port 5432; the dev user/pass are the ones the service created.
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:-deepfake_user}:${DB_PASSWORD:-deepfake_password}@postgres:5432/${DB_NAME:-deepfake_detector}
+    command: >
+      /bin/sh -c "
+      pip install --quiet -r /srv/requirements.txt &&
+      alembic upgrade head &&
+      echo 'Migrations applied';
+      "
+    networks:
+      - dev_network
+
+networks:
+  dev_network:
+    driver: bridge
+
+volumes:
+  postgres_dev_data:
+    driver: local
+  minio_dev_data:
+    driver: local

@@ -1,0 +1,54 @@
+# Security: exclude secrets and dev-only files from build context
+.env
+.env.*
+!.env.example
+.env.development
+.env.staging
+.env.production
+.env.test
+*.pem
+*.key
+*.p12
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+coverage.xml
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+
+# Data and training artifacts
+data/
+experiments/
+evaluation_results/
+external_datasets/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+
+# IDE / editor
+.vscode/
+.idea/
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+
+# Notebooks
+.ipynb_checkpoints/
+
+# Logs
+*.log
+reports/
+
+# Docker
+Dockerfile
+docker-compose*.yml

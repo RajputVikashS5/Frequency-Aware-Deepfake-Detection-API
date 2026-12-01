@@ -78,6 +78,9 @@ class TaskDetectionResponse(BaseModel):
 class AnalysisResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # ID is only returned after the Analysis row has committed.
+    id: str | None = None
+    persisted: bool = False
     status: str
     inference_available: bool
     task: str | None = None

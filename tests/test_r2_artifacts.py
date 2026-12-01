@@ -38,6 +38,10 @@ class FakeR2Client:
         self.objects = {}
         self.uploads = []
         self.downloads = []
+        self.buckets_checked = []
+
+    def head_bucket(self, *, Bucket):
+        self.buckets_checked.append(Bucket)
 
     def head_object(self, *, Bucket, Key):
         if Key not in self.objects:
@@ -76,6 +80,15 @@ def _store(client):
     store = R2ArtifactStore(_config())
     store._client = client
     return store
+
+
+def test_connection_verification_uses_configured_bucket():
+    client = FakeR2Client()
+    store = _store(client)
+
+    store.verify_connection()
+
+    assert client.buckets_checked == ["test-bucket"]
 
 
 def test_verified_upload_adds_sha_metadata_multipart_and_progress(tmp_path):
@@ -117,6 +130,26 @@ def test_verified_upload_refuses_collision_without_overwriting(tmp_path):
 
     assert len(client.uploads) == 1
     assert client.objects["staging/object.csv"]["body"] == original
+
+
+def test_verified_upload_reuses_identical_existing_object_but_rejects_mismatch(tmp_path):
+    source = tmp_path / "manifest.csv"
+    source.write_bytes(b"same content")
+    client = FakeR2Client()
+    store = _store(client)
+    key = "staging/idempotent.csv"
+
+    first = store.upload_artifact_verified(source, key)
+    repeated = store.upload_artifact_verified(source, key, reuse_identical=True)
+
+    assert repeated == first
+    assert len(client.uploads) == 1
+
+    source.write_bytes(b"different content")
+    with pytest.raises(R2ObjectCollisionError, match="different content"):
+        store.upload_artifact_verified(source, key, reuse_identical=True)
+    assert len(client.uploads) == 1
+    assert client.objects[key]["body"] == b"same content"
 
 
 def test_verified_upload_retries_transient_failures_with_exponential_delay(

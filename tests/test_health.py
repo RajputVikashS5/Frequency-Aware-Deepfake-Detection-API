@@ -1,4 +1,6 @@
 import io
+from unittest.mock import AsyncMock, Mock
+
 import cv2
 import numpy as np
 from fastapi.testclient import TestClient
@@ -31,6 +33,8 @@ def test_analyze_image_endpoint_returns_diagnostic_only_response():
     response = client.post('/api/v1/analyze', files=files)
     assert response.status_code == 200
     data = response.json()
+    assert data["persisted"] is False
+    assert data["id"] is None
     assert data["inference_available"] is inference_model.available
     assert data["status"] == (
         "inference_complete" if inference_model.available else "diagnostic_complete"
@@ -59,6 +63,39 @@ def test_analyze_image_endpoint_returns_diagnostic_only_response():
     assert 'face_crop' in data['visualizations']
     assert 'fft_spectrum' in data['visualizations']
     assert 'dwt_subbands' in data['visualizations']
+
+
+def test_analyze_database_failure_returns_no_analysis_id(monkeypatch):
+    original_persistence_enabled = app_module.settings.persistence_enabled
+    object.__setattr__(app_module.settings, "persistence_enabled", True)
+    persist = AsyncMock(return_value=False)
+    upload = Mock()
+    monkeypatch.setattr(app_module, "persist_analysis", persist)
+    monkeypatch.setattr(app_module, "spawn_retained_upload", upload)
+    app_module.limiter._storage.reset()
+
+    dummy = np.zeros((200, 200, 3), dtype=np.uint8)
+    cv2.circle(dummy, (100, 100), 40, (255, 200, 150), -1)
+    _, buf = cv2.imencode(".jpg", dummy)
+
+    try:
+        response = client.post(
+            "/api/v1/analyze",
+            files={"file": ("test.jpg", io.BytesIO(buf.tobytes()), "image/jpeg")},
+        )
+    finally:
+        object.__setattr__(
+            app_module.settings, "persistence_enabled", original_persistence_enabled
+        )
+
+    assert response.status_code == 200
+    assert response.json()["persisted"] is False
+    assert response.json()["id"] is None
+    persist.assert_awaited_once()
+    assert persist.await_args.kwargs["content_type"] == "image/jpeg"
+    assert persist.await_args.kwargs["width"] == 200
+    assert persist.await_args.kwargs["height"] == 200
+    upload.assert_not_called()
 
 
 def test_predict_compatibility_alias_is_diagnostic_only():

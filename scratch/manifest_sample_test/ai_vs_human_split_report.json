@@ -1,0 +1,43 @@
+{
+  "report_type": "dataset_split_and_validation_report",
+  "created_at_utc": "2026-11-27T19:01:52.955714+00:00",
+  "dataset_slug": "alessandrasala79/ai-vs-human-generated-dataset",
+  "source_record_count": 256,
+  "manifest_split_counts": {
+    "test": 50,
+    "train": 180,
+    "val": 26
+  },
+  "class_counts_by_split": {
+    "train": {
+      "0": 90,
+      "1": 90
+    },
+    "val": {
+      "0": 13,
+      "1": 13
+    },
+    "test": {
+      "0": 25,
+      "1": 25
+    }
+  },
+  "grouping": {
+    "generator_or_prompt": "unavailable",
+    "identity_ids": "unavailable",
+    "stable_source_ids": "unavailable",
+    "group_key": "per-image md5 id",
+    "group_key_quality": "real",
+    "leakage_safe_grouped_split": false,
+    "statement": "No generator/prompt/identity metadata is published. Records are split by label-stratified seeded shuffle with exact decoded-pixel duplicates removed; near-duplicate cross-split pairs are reported for manual review."
+  },
+  "validation": {
+    "failed_image_reasons": {},
+    "exact_duplicate_excluded": 0,
+    "near_duplicate_cross_split_candidate_pairs": 0,
+    "near_duplicate_method": "64-bit dHash; Hamming distance <= 4; candidates require manual review and are not automatically excluded.",
+    "near_duplicate_examples": []
+  },
+  "dataset_manifest_hash": "4faeb88785310129a4e4e85a2761b072610456f92d4db54917a9215965b6ae7d",
+  "split_manifest_hash": "242ee52d07ecc0076cb653db1e0cbf2121e04818321a62a93a3fb023ca67b54a"
+}

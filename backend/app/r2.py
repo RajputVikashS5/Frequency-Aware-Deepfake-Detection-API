@@ -110,6 +110,11 @@ class R2ArtifactStore:
             self._client = client
         return self._client
 
+    def verify_connection(self) -> None:
+        """Verify bucket connectivity using this store's configured R2 client."""
+
+        self._get_client().head_bucket(Bucket=self.config.r2_bucket)
+
     def upload_artifact(self, path: str | Path, key: str) -> None:
         """Upload an explicitly supplied future artifact, never an uploaded image."""
 
@@ -205,6 +210,7 @@ class R2ArtifactStore:
         path: str | Path,
         key: str,
         *,
+        reuse_identical: bool = False,
         content_type: str | None = None,
         metadata: Mapping[str, str] | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
@@ -218,9 +224,6 @@ class R2ArtifactStore:
             raise FileNotFoundError(f"R2 upload source is not a file: {source}")
         key = self._validate_key(key)
         client = self._get_client()
-        if self._head_object(client, self.config.r2_bucket, key) is not None:
-            raise R2ObjectCollisionError(f"R2 object already exists; refusing overwrite: {key}")
-
         size_bytes = source.stat().st_size
         sha256 = self._sha256_file(source)
         resolved_content_type = (
@@ -233,6 +236,29 @@ class R2ArtifactStore:
             for name, value in (metadata or {}).items()
         }
         object_metadata["sha256"] = sha256
+
+        existing = self._head_object(client, self.config.r2_bucket, key)
+        if existing is not None:
+            if reuse_identical:
+                try:
+                    self._verify_head(
+                        client,
+                        key,
+                        size_bytes=size_bytes,
+                        sha256=sha256,
+                        content_type=resolved_content_type,
+                    )
+                except R2IntegrityError as exc:
+                    raise R2ObjectCollisionError(
+                        f"R2 object already exists with different content; refusing overwrite: {key}"
+                    ) from exc
+                return R2ArtifactUploadResult(
+                    key=key,
+                    size_bytes=size_bytes,
+                    sha256=sha256,
+                    content_type=resolved_content_type,
+                )
+            raise R2ObjectCollisionError(f"R2 object already exists; refusing overwrite: {key}")
 
         from boto3.exceptions import S3UploadFailedError
         from boto3.s3.transfer import TransferConfig
