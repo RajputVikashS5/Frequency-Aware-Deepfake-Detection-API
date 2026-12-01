@@ -13,13 +13,12 @@ Security rules:
   cannot delete another user's record.
 - File deletion removes object-store files before deleting the DB row.
   If file deletion fails the row stays and the endpoint returns 502.
-- The ``cursor`` parameter is validated: an invalid timestamp returns 400.
+- The ``cursor`` parameter is validated: an invalid cursor returns 400.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -31,6 +30,7 @@ from ..db.session import get_async_session
 from ..history_service import (
     DeleteResult,
     delete_analysis,
+    decode_analysis_cursor,
     get_analysis,
     get_analysis_for_admin,
     list_analyses,
@@ -96,12 +96,12 @@ async def list_history(
     """
     if cursor is not None:
         try:
-            datetime.fromisoformat(cursor)
-        except ValueError:
+            decode_analysis_cursor(cursor)
+        except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid cursor: must be an ISO-8601 timestamp string",
-            )
+                detail="Invalid cursor: must be an encoded analysis cursor",
+            ) from exc
 
     if is_admin(principal):
         rows, next_cursor = await list_all_analyses(

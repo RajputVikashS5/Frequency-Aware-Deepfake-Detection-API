@@ -21,6 +21,9 @@ packages are not installed.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 import logging
 import hashlib
 from datetime import datetime, timedelta
@@ -46,6 +49,39 @@ def scoped(query: Any, owner_id: str) -> Any:
     return query.where(Analysis.owner_id == owner_id)
 
 
+def encode_analysis_cursor(created_at: datetime, analysis_id: str) -> str:
+    """Encode the stable descending-pagination key as an opaque URL-safe token."""
+    payload = json.dumps(
+        {"created_at": created_at.isoformat(), "id": analysis_id},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_analysis_cursor(cursor: str) -> tuple[datetime, str]:
+    """Decode a pagination cursor containing both sort fields."""
+    try:
+        padded_cursor = cursor + "=" * (-len(cursor) % 4)
+        payload = json.loads(
+            base64.urlsafe_b64decode(padded_cursor.encode("ascii"))
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Cursor payload must be an object")
+        created_at = datetime.fromisoformat(payload["created_at"])
+        analysis_id = payload["id"]
+        if not isinstance(analysis_id, str) or not analysis_id:
+            raise ValueError("Cursor ID must be a non-empty string")
+    except (
+        binascii.Error,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        raise ValueError("Invalid analysis cursor") from exc
+    return created_at, analysis_id
+
+
 def _analysis_list_statement(limit: int) -> Any:
     from sqlalchemy import select as sa_select
     from sqlalchemy.orm import selectinload
@@ -66,11 +102,20 @@ async def _fetch_analysis_page(
     cursor: Optional[str],
     verdict: Optional[str],
 ) -> tuple[list[Any], Optional[str]]:
+    from sqlalchemy import and_, or_
     from .db.models import Analysis
 
     if cursor is not None:
-        cursor_dt = datetime.fromisoformat(cursor)
-        stmt = stmt.where(Analysis.created_at < cursor_dt)
+        cursor_dt, cursor_id = decode_analysis_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                Analysis.created_at < cursor_dt,
+                and_(
+                    Analysis.created_at == cursor_dt,
+                    Analysis.id < cursor_id,
+                ),
+            )
+        )
     if verdict is not None:
         stmt = stmt.where(Analysis.verdict == verdict)
 
@@ -80,7 +125,11 @@ async def _fetch_analysis_page(
     has_next = len(rows) > limit
     if has_next:
         rows = rows[:limit]
-        next_cursor = rows[-1].created_at.isoformat() if rows else None
+        next_cursor = (
+            encode_analysis_cursor(rows[-1].created_at, str(rows[-1].id))
+            if rows
+            else None
+        )
     else:
         next_cursor = None
 
@@ -100,13 +149,11 @@ async def list_analyses(
 ) -> tuple[list[Any], Optional[str]]:
     """Return a page of ``Analysis`` rows plus the cursor for the next page.
 
-    Keyset pagination: ``cursor`` is the ISO-8601 ``created_at`` of the
-    last item in the previous page. Pass it back to fetch the next page.
-    If the cursor is not a valid ISO-8601 timestamp the caller should
-    have already returned 400; this function assumes it is valid.
+    Keyset pagination: ``cursor`` encodes both ``created_at`` and ``id`` of
+    the last item in the previous page, matching the descending sort order.
 
-    Returns ``(rows, next_cursor)``.  ``next_cursor`` is ``None`` when
-    there are no more rows.
+    Returns ``(rows, next_cursor)``. ``next_cursor`` is ``None`` when there
+    are no more rows.
     """
     stmt = scoped(_analysis_list_statement(limit), owner_id)
     return await _fetch_analysis_page(session, stmt, limit, cursor, verdict)
