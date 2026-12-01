@@ -1,9 +1,9 @@
 """Tests for Task 18: Redis rate limiting and result cache.
 
-All tests use fakes — no real Redis is required.
 Tests cover:
-- 101st request within the window returns 429 with Retry-After
+- 11th request within the window returns 429 with Retry-After
 - Redis ConnectionError falls back to the local limiter
+- A real Redis concurrency check runs when REDIS_TEST_URL is configured.
 - Cache hit skips inference (fake client returns a stored result)
 - Cache keys include the model version
 - All cache keys carry a TTL (no keys without TTL)
@@ -12,8 +12,14 @@ Tests cover:
 
 from __future__ import annotations
 
+import math
+import os
 import sys
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 # Ensure the backend package is importable
 _repo_root = str(Path(__file__).resolve().parents[2])
@@ -35,6 +41,7 @@ class FakeRedis:
         self.ttls: dict[str, int] = {}
         self.zsets: dict[str, dict[str, float]] = {}
         self.calls: list[str] = []
+        self._lock = threading.Lock()
 
     def get(self, key: str):
         self.calls.append(f"get:{key}")
@@ -54,8 +61,35 @@ class FakeRedis:
     def ping(self) -> bool:
         return True
 
-    def pipeline(self):
-        return FakePipeline(self)
+    def eval(self, script, numkeys, *args):
+        assert numkeys == 1
+        assert "ZREMRANGEBYSCORE" in script
+        assert "ZADD" in script
+        key, now_ms, window_ms, limit, ttl, member = args
+        self.calls.append(f"eval:{key}")
+        with self._lock:
+            zset = self.zsets.setdefault(key, {})
+            cutoff = int(now_ms) - int(window_ms)
+            self.zsets[key] = {
+                current_member: score
+                for current_member, score in zset.items()
+                if score > cutoff
+            }
+            zset = self.zsets[key]
+            if len(zset) >= int(limit):
+                oldest_score = min(zset.values())
+                retry_after = max(
+                    1,
+                    math.ceil(
+                        (oldest_score + int(window_ms) - int(now_ms)) / 1000
+                    ),
+                )
+                self.ttls[key] = int(ttl)
+                return [0, retry_after]
+
+            zset[member] = int(now_ms)
+            self.ttls[key] = int(ttl)
+            return [1, 0]
 
 
 class FakeRedisError(FakeRedis):
@@ -70,50 +104,16 @@ class FakeRedisError(FakeRedis):
     def ping(self):
         raise ConnectionError("simulated connection failure")
 
-    def pipeline(self):
+    def eval(self, script, numkeys, *args):
         raise ConnectionError("simulated connection failure")
-
-
-class FakePipeline:
-    """Fake pipeline for the rate limiter."""
-
-    def __init__(self, client: FakeRedis):
-        self._client = client
-        self._ops: list[tuple] = []
-
-    def zremrangebyscore(self, key: str, min_: int, max_: int):
-        self._ops.append(("zremrangebyscore", key, min_, max_))
-        return self
-
-    def zcard(self, key: str):
-        self._ops.append(("zcard", key))
-        return self
-
-    def zadd(self, key: str, mapping: dict):
-        self._ops.append(("zadd", key, mapping))
-        return self
-
-    def expire(self, key: str, ttl: int):
-        self._ops.append(("expire", key, ttl))
-        return self
-
-    def execute(self):
-        results = []
-        for op in self._ops:
-            if op[0] == "zcard":
-                key = op[1]
-                zset = self._client.zsets.get(key, {})
-                results.append(len(zset))
-        self._ops = []
-        return results
 
 
 # ---------------------------------------------------------------------------
 # RateLimiter tests
 # ---------------------------------------------------------------------------
 
-def test_rate_limiter_101st_request_returns_429():
-    """The 101st request within a 10-request window is rejected with Retry-After."""
+def test_rate_limiter_11th_request_returns_429():
+    """The 11th request within a 10-request window is rejected with Retry-After."""
     pytest.importorskip("redis")
     from backend.app.rate_limiter import RateLimiter
 
@@ -129,7 +129,38 @@ def test_rate_limiter_101st_request_returns_429():
     # 11th request is rejected
     allowed, retry_after = limiter.allow("1.2.3.4")
     assert allowed is False, "11th request should be rejected"
-    assert retry_after >= 1, "Retry-After must be at least 1 second"
+    assert 1 <= retry_after <= 60, "Retry-After must reflect the oldest request"
+
+
+def test_rate_limiter_retry_after_uses_oldest_request_expiry():
+    pytest.importorskip("redis")
+    from backend.app.rate_limiter import RateLimiter
+
+    fake = FakeRedis()
+    limiter = RateLimiter(limit=10, window=60, redis_client=fake)
+    with patch(
+        "backend.app.rate_limiter.time.time",
+        side_effect=[1000.0] * 10 + [1020.0],
+    ):
+        for _ in range(10):
+            assert limiter.allow("retry-after-test")[0] is True
+        allowed, retry_after = limiter.allow("retry-after-test")
+
+    assert allowed is False
+    assert retry_after == 40
+
+
+def test_rate_limiter_uses_unique_members_for_same_millisecond_requests():
+    pytest.importorskip("redis")
+    from backend.app.rate_limiter import RateLimiter
+
+    fake = FakeRedis()
+    limiter = RateLimiter(limit=10, window=60, redis_client=fake)
+    with patch("backend.app.rate_limiter.time.time", return_value=1000.0):
+        for _ in range(10):
+            assert limiter.allow("same-millisecond-test")[0] is True
+
+    assert len(fake.zsets["rl:same-millisecond-test"]) == 10
 
 
 def test_rate_limiter_falls_back_to_local_on_connection_error():
@@ -165,6 +196,19 @@ def test_rate_limiter_no_redis_uses_local_fallback():
     rejected, retry_after = limiter.allow("9.9.9.9")
     assert rejected is False
     assert retry_after >= 1
+
+
+def test_local_rate_limiter_retry_after_uses_oldest_request():
+    from backend.app.rate_limiter import LocalRateLimiter
+
+    limiter = LocalRateLimiter(limit=2, window=60)
+    with patch(
+        "backend.app.rate_limiter.time.monotonic",
+        side_effect=[100.0, 100.0, 120.0],
+    ):
+        assert limiter.allow("local-retry-test") == (True, 0)
+        assert limiter.allow("local-retry-test") == (True, 0)
+        assert limiter.allow("local-retry-test") == (False, 40)
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +311,7 @@ def test_rate_limiter_keys_have_ttl():
 
     rl_key = "rl:10.0.0.1"
     assert rl_key.startswith("rl:")
+    assert fake.ttls[rl_key] == 61
 
 
 # ---------------------------------------------------------------------------
@@ -298,3 +343,29 @@ def test_cache_does_not_store_image_bytes():
     assert "score" in stored
     assert "image_bytes" not in stored
     assert "owner_id" not in stored
+
+
+@pytest.mark.skipif(
+    not os.environ.get("REDIS_TEST_URL"),
+    reason="Set REDIS_TEST_URL to a disposable real Redis instance",
+)
+def test_real_redis_allows_exactly_ten_of_fifty_concurrent_requests():
+    redis = pytest.importorskip("redis")
+    from backend.app.rate_limiter import RateLimiter
+
+    client = redis.Redis.from_url(os.environ["REDIS_TEST_URL"])
+    client.ping()
+    limiter = RateLimiter(limit=10, window=60, redis_client=client)
+    client_ip = f"concurrency-test-{uuid.uuid4()}"
+    key = limiter._redis_key(client_ip)
+    try:
+        with ThreadPoolExecutor(max_workers=50) as executor:
+            outcomes = list(
+                executor.map(lambda _: limiter.allow(client_ip), range(50))
+            )
+
+        assert sum(allowed for allowed, _ in outcomes) == 10
+        assert client.zcard(key) == 10
+    finally:
+        client.delete(key)
+        client.close()

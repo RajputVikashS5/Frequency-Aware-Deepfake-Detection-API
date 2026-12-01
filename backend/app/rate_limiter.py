@@ -5,7 +5,7 @@ Design invariants:
   (safe for single-instance dev; not for multi-instance production without
   Redis).
 - ``allow()`` returns ``(allowed, retry_after_seconds)``.
-- The 101st request within a 60-second window returns ``(False, N)`` where
+- The 11th request within a 60-second window returns ``(False, N)`` where
   N is the number of seconds until the oldest request in the window expires.
 - Key format in Redis: ``rl:{client_ip}`` (a sorted-set sliding window).
 - All Redis keys carry a TTL (the window duration + 1s).
@@ -14,7 +14,10 @@ Design invariants:
 from __future__ import annotations
 
 import logging
+import math
+import threading
 import time
+import uuid
 from collections import deque
 from typing import Deque, Tuple
 
@@ -30,7 +33,32 @@ logger = logging.getLogger(__name__)
 _DEFAULT_LIMIT = 10          # requests
 _DEFAULT_WINDOW = 60        # seconds
 _REDIS_KEY_PREFIX = "rl"
-_REDIS_KEY_TTL = 120       # key TTL (window + margin)
+
+_SLIDING_WINDOW_SCRIPT = """
+local key = KEYS[1]
+local now_ms = tonumber(ARGV[1])
+local window_ms = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local ttl_seconds = tonumber(ARGV[4])
+local member = ARGV[5]
+
+redis.call("ZREMRANGEBYSCORE", key, "-inf", now_ms - window_ms)
+local count = redis.call("ZCARD", key)
+if count >= limit then
+    local oldest = redis.call("ZRANGE", key, 0, 0, "WITHSCORES")
+    if #oldest == 0 then
+        return {0, 1}
+    end
+    local retry_ms = tonumber(oldest[2]) + window_ms - now_ms
+    local retry_after = math.max(1, math.ceil(retry_ms / 1000))
+    redis.call("EXPIRE", key, ttl_seconds)
+    return {0, retry_after}
+end
+
+redis.call("ZADD", key, now_ms, member)
+redis.call("EXPIRE", key, ttl_seconds)
+return {1, 0}
+"""
 
 
 # ---------------------------------------------------------------------------
@@ -50,7 +78,7 @@ class LocalRateLimiter:
         self._window = window
         # client_key -> deque of request timestamps
         self._buckets: dict[str, Deque[float]] = {}
-        self._lock = __import__("threading").Lock()
+        self._lock = threading.Lock()
 
     def allow(self, client_key: str) -> Tuple[bool, int]:
         """Return (allowed, retry_after_seconds)."""
@@ -62,7 +90,7 @@ class LocalRateLimiter:
                 dq.popleft()
             if len(dq) >= self._limit:
                 # Oldest request in window; wait until it expires
-                retry_after = int(self._window - (now - dq[0])) + 1
+                retry_after = math.ceil(self._window - (now - dq[0]))
                 return False, max(retry_after, 1)
             dq.append(now)
             return True, 0
@@ -98,29 +126,20 @@ class RateLimiter:
         if self._redis is None:
             return None
         try:
-            import redis as _redis
             key = self._redis_key(client_ip)
             now_ms = int(time.time() * 1000)
             window_ms = self._window * 1000
-
-            pipe = self._redis.pipeline()
-            # Remove entries older than the window
-            pipe.zremrangebyscore(key, 0, now_ms - window_ms)
-            # Count entries in the window
-            pipe.zcard(key)
-            results = pipe.execute()
-            count = results[1]
-
-            if count >= self._limit:
-                retry_after = int(self._window - ((now_ms - (now_ms - window_ms)) / 1000))
-                return False, max(retry_after, 1)
-
-            # Add this request to the window
-            pipe2 = self._redis.pipeline()
-            pipe2.zadd(key, {str(now_ms): now_ms})
-            pipe2.expire(key, _REDIS_KEY_TTL)
-            pipe2.execute()
-            return True, 0
+            response = self._redis.eval(
+                _SLIDING_WINDOW_SCRIPT,
+                1,
+                key,
+                now_ms,
+                window_ms,
+                self._limit,
+                self._window + 1,
+                f"{now_ms}:{uuid.uuid4().hex}",
+            )
+            return bool(int(response[0])), int(response[1])
 
         except Exception as exc:
             # ConnectionError, TimeoutError, etc. — fall back silently
