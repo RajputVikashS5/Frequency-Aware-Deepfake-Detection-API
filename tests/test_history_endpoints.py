@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import uuid
 from datetime import datetime, timedelta
 from typing import Any
 from pathlib import Path
@@ -34,6 +35,12 @@ if _repo_root not in sys.path:
 # Helpers
 # ---------------------------------------------------------------------------
 
+# Valid UUIDs for testing - these must be valid UUIDs for the _require_uuid guard
+TEST_UUID_USER_A = "f9e89861-d5fd-4665-851f-d40fd16fe874"  # owned by user-a
+TEST_UUID_USER_B = "55f6d69d-79c7-4780-bf25-20a71eeaa221"  # owned by user-b
+TEST_UUID_USER_A_2 = str(uuid.uuid4())  # second record for user-a
+
+
 class MockAnalysis:
     def __init__(self, id="a1", owner_id="user-a", verdict="LIKELY MANIPULATED"):
         self.id = id
@@ -43,6 +50,7 @@ class MockAnalysis:
         self.input_sha256 = "abc123"
         self.input_width = 640
         self.input_height = 480
+        self.input_filesize_kb = 125.5
         self.input_content_type = "image/jpeg"
         self.prediction = "likely_manipulated"
         self.score = 0.9
@@ -115,13 +123,18 @@ def history_client(monkeypatch):
     """Create the history router with auth configured and a fake DB session."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from pydantic import SecretStr
 
     from backend.app.db.session import get_async_session
     from backend.app.routes.analyses import router
+    from backend.app.settings import settings
 
-    monkeypatch.setenv("AUTH_JWT_SECRET", JWT_TEST_SECRET)
-    monkeypatch.setenv("AUTH_JWT_ISSUER", "history-test-issuer")
-    monkeypatch.setenv("AUTH_JWT_AUDIENCE", "history-test-api")
+    # auth.py validates against the already-built ``settings`` object, NOT the
+    # process environment, so override those attributes directly (setenv alone
+    # would not reach the cached config and every request would 401).
+    monkeypatch.setattr(settings, "auth_jwt_secret", SecretStr(JWT_TEST_SECRET))
+    monkeypatch.setattr(settings, "auth_jwt_issuer", "history-test-issuer")
+    monkeypatch.setattr(settings, "auth_jwt_audience", "history-test-api")
 
     app = FastAPI()
     app.include_router(router)
@@ -157,9 +170,9 @@ def _jwt_token(subject: str, roles: list[str] | None = None, secret: str = JWT_T
     ("method", "path"),
     [
         ("GET", "/api/v1/analyses"),
-        ("GET", "/api/v1/analyses/owned-b"),
-        ("GET", "/api/v1/analyses/owned-b/artifacts/art-1/presigned-url"),
-        ("DELETE", "/api/v1/analyses/owned-b"),
+        ("GET", f"/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221"),
+        ("GET", f"/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221/artifacts/art-1/presigned-url"),
+        ("DELETE", f"/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221"),
     ],
 )
 def test_missing_credentials_return_401(history_client, method, path):
@@ -168,7 +181,7 @@ def test_missing_credentials_return_401(history_client, method, path):
 
 
 def test_user_cannot_list_another_users_records(history_client):
-    analysis = MockAnalysis(id="owned-a", owner_id="user-a")
+    analysis = MockAnalysis(id="f9e89861-d5fd-4665-851f-d40fd16fe874", owner_id="user-a")
     with patch(
         "backend.app.routes.analyses.list_analyses",
         new=AsyncMock(return_value=([analysis], None)),
@@ -183,18 +196,20 @@ def test_user_cannot_list_another_users_records(history_client):
 
     assert response.status_code == 200
     assert [item["owner_id"] for item in response.json()["analyses"]] == ["user-a"]
+    assert response.json()["analyses"][0]["input_filesize_kb"] == 125.5
     list_mock.assert_awaited_once()
     assert list_mock.await_args is not None
     assert list_mock.await_args.kwargs["owner_id"] == "user-a"
 
 
 def test_user_cannot_read_another_users_record(history_client):
+    valid_uuid = str(uuid.uuid4())
     with patch(
         "backend.app.routes.analyses.get_analysis",
         new=AsyncMock(return_value=None),
     ) as get_mock:
         response = history_client.get(
-            "/api/v1/analyses/owned-b",
+            f"/api/v1/analyses/{valid_uuid}",
             headers={"Authorization": f"Bearer {_jwt_token('user-a')}"},
         )
 
@@ -207,10 +222,10 @@ def test_user_cannot_read_another_users_record(history_client):
 def test_artifact_url_is_owner_scoped_and_short_lived(history_client, monkeypatch):
     from backend.app.routes import analyses as analyses_module
 
-    record = MockAnalysis(id="owned-a", owner_id="user-a")
+    record = MockAnalysis(id="f9e89861-d5fd-4665-851f-d40fd16fe874", owner_id="user-a")
     artifact = MagicMock(
         id="artifact-1",
-        storage_key="images/user-a/owned-a/test.jpg",
+        storage_key="images/user-a/f9e89861-d5fd-4665-851f-d40fd16fe874/test.jpg",
         storage_backend="s3",
     )
     record.artifacts = [artifact]
@@ -233,7 +248,7 @@ def test_artifact_url_is_owner_scoped_and_short_lived(history_client, monkeypatc
         ),
     ):
         response = history_client.get(
-            "/api/v1/analyses/owned-a/artifacts/artifact-1/presigned-url",
+            "/api/v1/analyses/f9e89861-d5fd-4665-851f-d40fd16fe874/artifacts/artifact-1/presigned-url",
             headers={"Authorization": f"Bearer {_jwt_token('user-a')}"},
         )
 
@@ -245,7 +260,7 @@ def test_artifact_url_is_owner_scoped_and_short_lived(history_client, monkeypatc
     }
     assert get_mock.await_args.kwargs["owner_id"] == "user-a"
     store.presigned_url.assert_awaited_once_with(
-        "images/user-a/owned-a/test.jpg",
+        "images/user-a/f9e89861-d5fd-4665-851f-d40fd16fe874/test.jpg",
         expires_in=300,
     )
 
@@ -259,7 +274,7 @@ def test_artifact_url_for_foreign_analysis_returns_404(history_client):
         patch("backend.app.routes.analyses.build_store") as store_mock,
     ):
         response = history_client.get(
-            "/api/v1/analyses/owned-b/artifacts/art-1/presigned-url",
+            "/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221/artifacts/art-1/presigned-url",
             headers={"Authorization": f"Bearer {_jwt_token('user-a')}"},
         )
 
@@ -276,7 +291,7 @@ def test_user_cannot_delete_another_users_record(history_client):
         new=AsyncMock(return_value=DeleteResult(DeleteResult.NOT_FOUND)),
     ) as delete_mock:
         response = history_client.delete(
-            "/api/v1/analyses/owned-b",
+            "/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221",
             headers={"Authorization": f"Bearer {_jwt_token('user-a')}"},
         )
 
@@ -287,7 +302,7 @@ def test_user_cannot_delete_another_users_record(history_client):
 
 
 def test_admin_access_requires_verified_admin_role(history_client):
-    record = MockAnalysis(id="owned-b", owner_id="user-b")
+    record = MockAnalysis(id="55f6d69d-79c7-4780-bf25-20a71eeaa221", owner_id="user-b")
     with (
         patch(
             "backend.app.routes.analyses.list_all_analyses",
@@ -318,7 +333,7 @@ def test_admin_access_requires_verified_admin_role(history_client):
         ) as audit_mock,
     ):
         response = history_client.get(
-            "/api/v1/analyses/owned-b",
+            "/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221",
             headers={"Authorization": f"Bearer {_jwt_token('admin-user', ['admin'])}"},
         )
 
@@ -337,7 +352,7 @@ def test_admin_access_requires_verified_admin_role(history_client):
         ) as admin_get_mock,
     ):
         response = history_client.get(
-            "/api/v1/analyses/owned-b",
+            "/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221",
             headers={"Authorization": f"Bearer {_jwt_token('dev-admin')}"},
         )
 
@@ -347,7 +362,7 @@ def test_admin_access_requires_verified_admin_role(history_client):
 
     forged_token = _jwt_token("attacker", ["admin"], secret="different-signing-key-that-is-32-bytes")
     response = history_client.get(
-        "/api/v1/analyses/owned-b",
+        "/api/v1/analyses/55f6d69d-79c7-4780-bf25-20a71eeaa221",
         headers={"Authorization": f"Bearer {forged_token}"},
     )
     assert response.status_code == 401
@@ -402,8 +417,20 @@ def test_delete_removes_files_and_row():
     ]
 
     store = MockStore(fail_delete=False)
+    events = []
+    original_delete = store.delete
+
+    async def track_object_delete(key):
+        await original_delete(key)
+        events.append(("object", key))
+
+    store.delete = track_object_delete
     mock_session = AsyncMock()
-    mock_session.delete = AsyncMock()
+
+    async def track_row_delete(record):
+        events.append(("row", record.id))
+
+    mock_session.delete = AsyncMock(side_effect=track_row_delete)
 
     async def run():
         with (
@@ -421,7 +448,9 @@ def test_delete_removes_files_and_row():
     assert result.status == DeleteResult.DELETED
     assert "artifacts/del-1/viz.png" in store.deleted_keys
     assert "artifacts/del-1/face.png" in store.deleted_keys
-    mock_session.delete.assert_called_once()
+    assert events[-1] == ("row", "del-1")
+    assert all(kind == "object" for kind, _ in events[:-1])
+    mock_session.delete.assert_awaited_once()
 
 
 def test_delete_stores_error_502_on_storage_failure():
@@ -579,6 +608,29 @@ def test_retention_job_idempotent():
     mock_session.delete.assert_awaited_once_with(analysis)
 
 
+def test_retention_can_be_scoped_to_owner():
+    pytest.importorskip("sqlalchemy")
+    from backend.app.history_service import delete_expired
+
+    mock_session = AsyncMock()
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = []
+    mock_session.execute = AsyncMock(return_value=result)
+
+    async def run():
+        await delete_expired(
+            mock_session,
+            retention_days=30,
+            settings=fake_settings_local(),
+            owner_id="smoke-owner",
+        )
+
+    asyncio.run(run())
+    statement = mock_session.execute.await_args.args[0]
+    compiled = str(statement.compile(compile_kwargs={"literal_binds": True}))
+    assert "analyses.owner_id = 'smoke-owner'" in compiled
+
+
 def test_retention_object_delete_failure_preserves_rows_for_retry():
     pytest.importorskip("sqlalchemy")
     from backend.app.history_service import ObjectStorageDeletionError, delete_expired
@@ -659,3 +711,4 @@ def test_list_analyses_pagination():
     assert len(result_rows) == 3
     assert next_cursor is not None
     assert isinstance(next_cursor, str)
+

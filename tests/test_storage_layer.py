@@ -301,6 +301,36 @@ def test_build_store_s3():
     assert isinstance(store, S3Store)
 
 
+def test_build_store_hybrid_is_s3_authoritative(tmp_path):
+    class HybridSettings:
+        file_storage_type = "hybrid"
+        storage_backend = "hybrid"
+        local_storage_path = str(tmp_path / "uploads")
+        s3_bucket_name = "test-bucket"
+        s3_region = "us-east-1"
+        s3_endpoint_url = ""
+        s3_public_endpoint_url = ""
+        s3_access_key_id = ""
+        s3_secret_access_key = ""
+        s3_sse_kms_key_id = None
+        s3_server_side_encryption = False
+        s3_presigned_url_seconds = 300
+
+    class FailingS3Client:
+        def put_object(self, **_kwargs):
+            raise OSError("simulated S3 outage")
+
+    store = build_store(HybridSettings())
+    assert isinstance(store, S3Store)
+    store._client = FailingS3Client()
+    store._client_endpoint = None
+
+    with pytest.raises(OSError, match="simulated S3 outage"):
+        asyncio.run(store.put("images/owner/analysis/image.png", b"data"))
+
+    assert not (tmp_path / "uploads").exists()
+
+
 def test_build_store_unknown_backend_rejected():
     class S:
         file_storage_type = "nfs"

@@ -4,12 +4,12 @@ The engine is configured from ``backend.app.settings`` and carries the
 required pool and timeout settings from the start:
 
 - ``pool_pre_ping`` (from settings, default True)
-- ``pool_recycle`` (from settings, default 3600)
+- ``pool_recycle`` (from settings, default 1800)
 - ``pool_timeout=10``
 - ``connect_args timeout=5`` (connection establishment timeout)
 - ``connect_args command_timeout=10`` (statement execution timeout)
 - ``connect_args["ssl"]`` — an ``ssl.SSLContext`` built from the TLS settings
-  (verify-full, require, or disable).  ``disable`` is only used when
+  (verify-full or dev-only disable).  ``disable`` is only used when
   ``APP_ENV`` is ``dev``.
 
 If ``database_pooled_endpoint`` is true the engine is created with the asyncpg
@@ -52,12 +52,13 @@ def _pooled_endpoint_engine_kwargs() -> dict[str, object]:
     connection pooler (pgbouncer / RDS Proxy / Supavisor).
 
     Per D5: when ``database_pooled_endpoint`` is true the asyncpg dialect
-    must be given a fixed prepared-statement name and a disabled statement
-    cache so that reusing a pooled connection does not collide on prepared
-    statements. We apply the documented engine kwargs
-    (``prepared_statement_name`` and ``statement_cache_size``) when both
-    SQLAlchemy and asyncpg are installed; otherwise we raise a clear error
-    (D5: "If they are not installed, raise the error and say so").
+    must be given a per-connection prepared-statement name and a disabled
+    statement cache so that reusing a pooled connection does not collide on
+    prepared statements. The SQLAlchemy 2.0 asyncpg dialect consumes these
+    via the ``connect_args`` dict as ``prepared_statement_cache_size`` and
+    ``prepared_statement_name_func`` (see the dialect source); we apply them
+    when both SQLAlchemy and asyncpg are installed; otherwise we raise a
+    clear error (D5: "If they are not installed, raise the error and say so").
 
     Returns an empty dict when the flag is off (no-op).
     """
@@ -83,8 +84,9 @@ def _pooled_endpoint_engine_kwargs() -> dict[str, object]:
                                     ("asyncpg", asyncpg_available)) if not ok]
         raise PooledEndpointError(
             "DATABASE_POOLED_ENDPOINT=true requires the asyncpg "
-            "transaction-mode engine options (prepared_statement_name and "
-            "statement_cache_size), which can only be applied when both "
+            "transaction-mode connect options (prepared_statement_cache_size "
+            "and prepared_statement_name_func, per the SQLAlchemy asyncpg "
+            "dialect), which can only be applied when both "
             "SQLAlchemy and asyncpg are installed. Missing: "
             + ", ".join(missing)
             + ". Install them (pinned in requirements.txt) or set "
@@ -96,9 +98,17 @@ def _pooled_endpoint_engine_kwargs() -> dict[str, object]:
     # A fixed prepared-statement name and a disabled statement cache are the
     # documented settings for routing asyncpg through a transaction-mode
     # pooler; see the SQLAlchemy PostgreSQL/asyncpg dialect reference.
+    # SQLAlchemy 2.0 uses prepared_statement_cache_size and
+    # prepared_statement_name_func for the asyncpg dialect. Each call must
+    # produce a *globally unique* prepared-statement name; reusing a name
+    # across calls causes DuplicatePreparedStatementError in transaction-mode
+    # poolers (Supavisor).
+    import uuid as _uuid
     return {
-        "prepared_statement_name": "deepfake_pooled_stmt",
-        "statement_cache_size": 0,
+        "prepared_statement_cache_size": 0,
+        "prepared_statement_name_func": lambda: (
+            f"deepfake_pooled_{_uuid.uuid4().hex[:16]}"
+        ),
     }
 
 
@@ -128,9 +138,11 @@ def create_engine(url: Optional[str] = None) -> "AsyncEngine":
     if ssl_context is not None:
         connect_args["ssl"] = ssl_context
 
-    # Pooled-endpoint engine kwargs (D5): raises PooledEndpointError when the
-    # flag is on and asyncpg/SQLAlchemy are missing.
-    engine_kwargs: dict[str, object] = _pooled_endpoint_engine_kwargs()
+    # Pooled-endpoint asyncpg options (D5): raises PooledEndpointError when the
+    # flag is on and asyncpg/SQLAlchemy are missing. These are asyncpg
+    # create_pool options, so they must go into connect_args — create_engine
+    # rejects them as engine-level kwargs (STOR-004).
+    connect_args.update(_pooled_endpoint_engine_kwargs())
 
     engine = create_async_engine(
         database_url,
@@ -141,7 +153,6 @@ def create_engine(url: Optional[str] = None) -> "AsyncEngine":
         pool_timeout=10,
         connect_args=connect_args,
         echo=settings.database_echo,
-        **engine_kwargs,
     )
 
     logger.info(
@@ -198,8 +209,12 @@ async def check_db_health() -> dict[str, object]:
             await connection.execute(text("SELECT 1"))
         return {"healthy": True, "status": "connected"}
     except Exception as exc:  # pragma: no cover - depends on live DB
-        logger.error("Database health check failed: %s", exc)
-        return {"healthy": False, "status": "disconnected", "error": str(exc)}
+        logger.error("Database health check failed (%s)", type(exc).__name__)
+        return {
+            "healthy": False,
+            "status": "disconnected",
+            "error": type(exc).__name__,
+        }
 
 
 async def dispose_engine() -> None:

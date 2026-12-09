@@ -118,6 +118,7 @@ class HealthResponse(BaseModel):
     mode: str
     version: str
     inference_available: bool
+    dependencies: dict[str, str] = Field(default_factory=dict)
 
 
 class ErrorResponse(BaseModel):

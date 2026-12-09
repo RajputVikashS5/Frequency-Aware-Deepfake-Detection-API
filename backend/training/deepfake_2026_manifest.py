@@ -315,7 +315,7 @@ def build_manifest(
             raw_numeric = -1
         original_split_counts[split] += 1
         original_label_counts[source_label] += 1
-        if source_label not in RAW_LABEL_MAPPING or raw_numeric != RAW_LABEL_MAPPING[source_label]:
+        if source_label not in RAW_LABEL_MAPPING or raw_numeric != RAW_LABEL_MAPPING.get(source_label):
             failed_records.append(
                 {
                     "source_image_id": image_id,

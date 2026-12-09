@@ -2,6 +2,9 @@ import { appConfig } from '../config/appConfig';
 import { apiClient } from './api';
 import { analyzeInDemoMode } from './demoService';
 import { historyService } from './historyService';
+import { authService } from './authService';
+
+const activeResults = new Map();
 
 /**
  * Main analysis facade. Dispatches to Demo Service or Backend API based on appConfig.
@@ -19,14 +22,17 @@ export const analysisService = {
     if (appConfig.isDemoMode) {
       result = await analyzeInDemoMode(file, previewUrl);
     } else {
-      // Future/Live FastAPI backend call
+      if (!authService.getToken()) {
+        throw new Error('Sign in with a valid account token before uploading an image.');
+      }
+
       const formData = new FormData();
       formData.append('file', file);
 
       try {
-        const response = await apiClient.post('/api/v1/analyze', formData, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        });
+        // Let axios set the multipart/form-data Content-Type and boundary
+        // automatically; an explicit header without a boundary breaks uploads.
+        const response = await apiClient.post('/api/v1/analyze', formData);
 
         const raw = response.data;
         const inferenceAvailable = raw.inference_available === true;
@@ -34,10 +40,11 @@ export const analysisService = {
         const isInconclusive = raw.prediction === 'inconclusive';
         const isManipulationModel = ['faceforensicspp', 'forgerynet'].includes(raw.checkpoint_task);
         result = {
-          id: `srv-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`,
+          id: raw.id || null,
           timestamp: new Date().toISOString(),
           processingTimeMs: null,
           isDemo: false,
+          persisted: raw.persisted === true,
           isDiagnostic: !inferenceAvailable,
           disclaimer: inferenceAvailable
             ? isManipulationModel
@@ -97,17 +104,52 @@ export const analysisService = {
       }
     }
 
-    // Save to local history
-    historyService.saveAnalysis(result);
+    if (result.persisted && !result.id) {
+      throw new Error('The server marked this analysis persisted but returned no record ID.');
+    }
+    if (!result.id) {
+      result.id = `active-${Date.now().toString(36)}-${Math.random().toString(36).substring(2, 6)}`;
+    }
+    activeResults.set(result.id, result);
     return result;
   },
 
   /**
-   * Retrieves an analysis by ID from history or memory.
+   * Retrieves a current-session result or an authenticated server record.
    * @param {string} id 
-   * @returns {object | null}
+   * @returns {Promise<object | null>}
    */
-  getAnalysisById(id) {
-    return historyService.getAnalysisById(id);
+  async getAnalysisById(id) {
+    if (id && id.startsWith('active-')) {
+      // Ephemeral, never-persisted session: only the in-memory result exists.
+      if (activeResults.has(id)) {
+        return activeResults.get(id);
+      }
+      throw new Error('This analysis session has expired or was cleared from memory. Please upload and analyze the image again.');
+    }
+    if (appConfig.isDemoMode) {
+      return activeResults.has(id) ? activeResults.get(id) : null;
+    }
+    // For a persisted analysis the server record is authoritative (it carries
+    // retained artifacts). Fetch it, but keep the live in-memory blob preview
+    // if we still have one so the just-uploaded image displays immediately.
+    const server = await historyService.getAnalysisById(id);
+    const cached = activeResults.get(id);
+    if (cached?.visualizations?.originalPreviewUrl) {
+      server.visualizations = {
+        ...server.visualizations,
+        originalPreviewUrl: cached.visualizations.originalPreviewUrl,
+      };
+    }
+    return server;
+  },
+
+  getArtifactUrl(analysisId, artifactId) {
+    return historyService.getArtifactUrl(analysisId, artifactId);
+  },
+
+  async deleteAnalysis(id) {
+    await historyService.deleteAnalysis(id);
+    activeResults.delete(id);
   },
 };

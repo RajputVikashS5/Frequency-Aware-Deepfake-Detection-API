@@ -1,14 +1,22 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import RegisterPage from './RegisterPage';
 import { authService } from '../services/authService';
+import { appConfig } from '../config/appConfig';
 
 describe('RegisterPage Component', () => {
+  const initialDemoMode = appConfig.isDemoMode;
+
   beforeEach(() => {
     vi.clearAllMocks();
     sessionStorage.clear();
+    appConfig.isDemoMode = true;
+  });
+
+  afterEach(() => {
+    appConfig.isDemoMode = initialDemoMode;
   });
 
   it('renders registration form and password requirements checklist', () => {

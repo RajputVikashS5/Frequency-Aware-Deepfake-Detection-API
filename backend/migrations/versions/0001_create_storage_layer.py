@@ -38,8 +38,8 @@ def upgrade() -> None:
     op.create_table(
         "model_versions",
         sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("checkpoint_hash", sa.String(length=64), nullable=False),
         sa.Column("checkpoint_path", sa.String(length=512), nullable=False),
         sa.Column("checkpoint_filename", sa.String(length=255), nullable=False),
@@ -80,8 +80,8 @@ def upgrade() -> None:
     op.create_table(
         "analyses",
         sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
-        sa.Column("updated_at", sa.DateTime(), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("owner_id", sa.String(length=100), nullable=True),
         sa.Column("input_filename", sa.String(length=512), nullable=False),
         sa.Column("input_sha256", sa.String(length=64), nullable=True),
@@ -138,7 +138,7 @@ def upgrade() -> None:
     op.create_table(
         "artifacts",
         sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
-        sa.Column("created_at", sa.DateTime(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("analysis_id", postgresql.UUID(as_uuid=False), nullable=False),
         sa.Column("artifact_type", sa.String(length=50), nullable=False),
         sa.Column("storage_backend", sa.String(length=20), nullable=False),
@@ -173,7 +173,7 @@ def upgrade() -> None:
     op.create_table(
         "audit_log",
         sa.Column("id", postgresql.UUID(as_uuid=False), nullable=False),
-        sa.Column("timestamp", sa.DateTime(), nullable=False),
+        sa.Column("timestamp", sa.DateTime(timezone=True), nullable=False),
         sa.Column("event_type", sa.String(length=100), nullable=False),
         sa.Column("event_action", sa.String(length=50), nullable=False),
         sa.Column("owner_id", sa.String(length=100), nullable=True),

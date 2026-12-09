@@ -18,7 +18,6 @@ grants live in deploy/sql/grants.sql.
 from __future__ import annotations
 
 import asyncio
-import asyncio
 from logging.config import fileConfig
 
 from alembic import context
@@ -27,8 +26,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from backend.app.db.base import Base
+from backend.app.db.session import _pooled_endpoint_engine_kwargs
 from backend.app.ssl_ctx import build_ssl_context
-from backend.app.settings import DatabaseSettings
+from backend.app.settings import build_database_settings
 from backend.migrations.resolve_url import resolve_migrate_url
 
 # This is the Alembic Config object, which provides
@@ -73,10 +73,12 @@ def _read_database_url() -> str:
 
     ``migration_database_url`` takes priority when set; otherwise
     ``database_url`` is used. Outside dev, an unset migration URL is refused
-    (the application role must not run migrations). ``%`` is escaped for the
-    configparser-based alembic.ini, and the scheme is adapted to asyncpg.
+    (the application role must not run migrations). Percent-encoded
+    credentials are preserved as-is because the resolved URL is passed
+    directly to the async engine, not through configparser, and the scheme is
+    adapted to asyncpg.
     """
-    settings = DatabaseSettings()
+    settings = build_database_settings()
     return resolve_migrate_url(
         database_url=settings.database_url.get_secret_value(),
         migration_database_url=settings.migration_database_url.get_secret_value(),
@@ -91,7 +93,7 @@ def _ssl_connect_args() -> dict[str, object]:
     TLS is never disabled: if the effective mode would be ``disable``, it is
     upgraded to ``verify-full``.
     """
-    settings = DatabaseSettings()
+    settings = build_database_settings()
     ssl_mode = settings.effective_ssl_mode
     ca_file = settings.database_ssl_ca_file
 
@@ -106,6 +108,11 @@ def _ssl_connect_args() -> dict[str, object]:
     ctx = build_ssl_context(ssl_mode, ca_file=ca_file)
     if ctx is not None:
         connect_args["ssl"] = ctx
+
+    # Merge in pooled-endpoint options if enabled (D5)
+    if settings.database_pooled_endpoint:
+        connect_args.update(_pooled_endpoint_engine_kwargs())
+
     return connect_args
 
 

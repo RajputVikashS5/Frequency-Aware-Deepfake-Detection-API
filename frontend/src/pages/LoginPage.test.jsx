@@ -1,14 +1,30 @@
 import React from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import LoginPage from './LoginPage';
 import { authService } from '../services/authService';
+import { appConfig } from '../config/appConfig';
 
 describe('LoginPage Component', () => {
+  const initialDemoMode = appConfig.isDemoMode;
+  const initialGoogleClientId = appConfig.googleClientId;
+  const initialGoogle = window.google;
+
   beforeEach(() => {
     vi.clearAllMocks();
     sessionStorage.clear();
+    appConfig.isDemoMode = true;
+  });
+
+  afterEach(() => {
+    appConfig.isDemoMode = initialDemoMode;
+    appConfig.googleClientId = initialGoogleClientId;
+    if (initialGoogle) {
+      window.google = initialGoogle;
+    } else {
+      delete window.google;
+    }
   });
 
   it('renders login form with email, password fields and sign in button', () => {
@@ -107,5 +123,67 @@ describe('LoginPage Component', () => {
     fireEvent.click(screen.getByRole('button', { name: /^sign in$/i }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/invalid demo credentials/i);
+  });
+
+  it('uses a backend-verified bearer token in live mode instead of simulated credentials', async () => {
+    appConfig.isDemoMode = false;
+    const loginWithTokenSpy = vi.spyOn(authService, 'loginWithToken').mockResolvedValue({
+      name: 'Authenticated user',
+    });
+
+    render(
+      <MemoryRouter>
+        <LoginPage />
+      </MemoryRouter>
+    );
+
+    expect(screen.getByLabelText(/^bearer token$/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^email address$/i)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/^bearer token$/i), {
+      target: { value: 'eyJhbGciOi...' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    await waitFor(() => {
+      expect(loginWithTokenSpy).toHaveBeenCalledWith('eyJhbGciOi...');
+    });
+  });
+
+  it('renders the Google sign-in option and exchanges its credential', async () => {
+    appConfig.isDemoMode = false;
+    appConfig.googleClientId = 'test-google-client-id';
+    let googleCallback;
+    const renderGoogleButton = vi.fn();
+    window.google = {
+      accounts: {
+        id: {
+          initialize: vi.fn(({ callback }) => {
+            googleCallback = callback;
+          }),
+          renderButton: renderGoogleButton,
+        },
+      },
+    };
+    const loginWithGoogleSpy = vi.spyOn(authService, 'loginWithGoogle').mockResolvedValue({
+      name: 'Test User',
+    });
+
+    render(
+      <MemoryRouter>
+        <LoginPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(renderGoogleButton).toHaveBeenCalledWith(
+        expect.any(HTMLElement),
+        expect.objectContaining({ text: 'continue_with' })
+      );
+    });
+    googleCallback({ credential: 'google-id-token' });
+
+    await waitFor(() => {
+      expect(loginWithGoogleSpy).toHaveBeenCalledWith('google-id-token');
+    });
   });
 });

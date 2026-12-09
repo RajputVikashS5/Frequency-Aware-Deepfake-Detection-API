@@ -193,14 +193,38 @@ Track database performance, cache hit rates, storage usage.
 
 ## Success Criteria
 
-✅ Predictions persisted to PostgreSQL with metadata
-✅ Images cached in Redis for quick retrieval
-✅ Visualizations stored in S3 with presigned URLs
-✅ Analytics endpoints queryable
-✅ Fallback to local storage if S3 unavailable
-✅ Rate limiting via Redis
-✅ Zero API response time increase (< 100ms overhead)
-✅ All existing endpoints working unchanged
+- [ ] **Predictions persisted to PostgreSQL with metadata** — unit coverage for the persistence payload and database-write failure is in [tests/test_persistence.py](tests/test_persistence.py); live PostgreSQL verification is in [scripts/smoke_test.py](scripts/smoke_test.py) and remains unproven until that runner passes.
+- [ ] **Images cached in Redis for quick retrieval** — not implemented: Redis stores inference metadata, not image bytes. [tests/test_redis_rate_limiting.py](tests/test_redis_rate_limiting.py) asserts the cache excludes image bytes and owner data.
+- [ ] **Retained uploads stored in S3 and retrieved by owner-scoped presigned URLs** — endpoint behavior has mocked coverage in [tests/test_history_endpoints.py](tests/test_history_endpoints.py); live MinIO upload/download/deletion is covered by [scripts/smoke_test.py](scripts/smoke_test.py) and remains unproven until that runner passes.
+- [ ] **Retention removes expired records and their objects safely** — idempotence and retry-on-object-failure are covered in [tests/test_history_endpoints.py](tests/test_history_endpoints.py); live owner-scoped row/object cleanup is covered by [scripts/smoke_test.py](scripts/smoke_test.py) and remains unproven until that runner passes.
+- [ ] **Analytics endpoints queryable** — no proving API integration test is currently identified; this criterion remains unverified.
+- [ ] **Fallback to local storage if S3 is unavailable** — intentionally not implemented. `hybrid` selects S3 as authoritative storage; [tests/test_storage_layer.py](tests/test_storage_layer.py) verifies there is no silent local fallback.
+- [ ] **Rate limiting via Redis** — the 50-concurrent-request integration test is in [tests/test_redis_rate_limiting.py](tests/test_redis_rate_limiting.py), and the live Redis check is in [scripts/smoke_test.py](scripts/smoke_test.py); leave unchecked until a real Redis run passes.
+- [ ] **Zero API response time increase (< 100ms overhead)** — no performance test currently proves this threshold.
+- [ ] **All existing endpoints working unchanged** — [tests/test_health.py](tests/test_health.py) covers selected health and analysis behavior, not full endpoint compatibility; the full criterion remains unproven.
+
+### Running the live smoke checks
+
+The Compose file at the repository root publishes PostgreSQL on `5432`, Redis
+on `6379`, and MinIO on `9000`. From the repository root:
+
+```powershell
+docker compose up -d postgres redis minio minio-client
+uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+python scripts/smoke_test.py
+```
+
+Configure the API and this runner with the same local database, Redis, MinIO,
+and JWT settings. The runner applies `alembic upgrade head`, checks for missing
+credentials and cross-owner access, exercises 50 concurrent Redis limiter
+requests, and performs disposable upload/history/artifact/delete/retention
+checks. It refuses remote API/database targets by default. Retention is skipped
+if expired rows already exist for its unique test owner, and the smoke run
+passes that owner filter to the retention function, so it cannot sweep other
+owners' records.
+Signed URLs, object keys, credentials, response bodies, and connection strings
+are not printed. The R2 verifier is separate; run
+`python -m backend.app.r2_verify` only when R2 is enabled and configured.
 
 ---
 

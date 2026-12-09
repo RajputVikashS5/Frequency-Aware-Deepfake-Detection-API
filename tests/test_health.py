@@ -1,10 +1,13 @@
 import io
-from unittest.mock import AsyncMock, Mock
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
 
 import cv2
+import jwt
 import numpy as np
 from fastapi.testclient import TestClient
 from PIL import Image
+from pydantic import SecretStr
 
 from backend.app import main as app_module
 from backend.app.main import app, inference_model
@@ -15,13 +18,65 @@ from backend.app.model_inference import InferenceResult
 client = TestClient(app)
 
 
-def test_health_endpoint_returns_ok():
+def test_health_endpoint_reports_dependency_states(monkeypatch):
+    from backend.app.settings import settings
+
+    monkeypatch.setattr(settings, "persistence_enabled", False)
+    monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "s3_enabled", False)
+    monkeypatch.setattr(settings, "r2_enabled", False)
     response = client.get('/health')
     assert response.status_code == 200
     payload = response.json()
     assert payload['status'] == 'ok'
     assert 'service' in payload
     assert payload['inference_available'] is inference_model.available
+    assert payload["dependencies"] == {
+        "postgresql": "disabled",
+        "redis": "disabled",
+        "object_storage": "disabled",
+        "dataset_storage": "disabled",
+    }
+
+
+def test_health_endpoint_marks_unreachable_object_storage_degraded(monkeypatch):
+    from backend.app.settings import settings
+
+    class UnavailableStore:
+        async def ping(self):
+            return False
+
+    monkeypatch.setattr(settings, "persistence_enabled", False)
+    monkeypatch.setattr(settings, "redis_url", "")
+    monkeypatch.setattr(settings, "s3_enabled", True)
+    monkeypatch.setattr(settings, "r2_enabled", False)
+    monkeypatch.setattr(
+        "backend.app.storage.build_store",
+        lambda _settings: UnavailableStore(),
+    )
+
+    response = client.get("/health")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "degraded"
+    assert payload["dependencies"]["object_storage"] == "unavailable"
+    assert "error" not in payload
+
+
+def test_health_endpoint_reports_configured_but_unavailable_redis(monkeypatch):
+    from backend.app.settings import settings
+
+    monkeypatch.setattr(settings, "persistence_enabled", False)
+    monkeypatch.setattr(settings, "redis_url", "rediss://configured")
+    monkeypatch.setattr(settings, "s3_enabled", False)
+    monkeypatch.setattr(settings, "r2_enabled", False)
+    monkeypatch.setattr("backend.app.redis_client.redis_client", None)
+
+    response = client.get("/health")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "degraded"
+    assert payload["dependencies"]["redis"] == "unavailable"
 
 
 def test_analyze_image_endpoint_returns_diagnostic_only_response():
@@ -69,9 +124,9 @@ def test_analyze_database_failure_returns_no_analysis_id(monkeypatch):
     original_persistence_enabled = app_module.settings.persistence_enabled
     object.__setattr__(app_module.settings, "persistence_enabled", True)
     persist = AsyncMock(return_value=False)
-    upload = Mock()
+    upload = AsyncMock()
     monkeypatch.setattr(app_module, "persist_analysis", persist)
-    monkeypatch.setattr(app_module, "spawn_retained_upload", upload)
+    monkeypatch.setattr(app_module, "persist_retained_upload", upload)
     app_module.limiter._storage.reset()
 
     dummy = np.zeros((200, 200, 3), dtype=np.uint8)
@@ -82,6 +137,7 @@ def test_analyze_database_failure_returns_no_analysis_id(monkeypatch):
         response = client.post(
             "/api/v1/analyze",
             files={"file": ("test.jpg", io.BytesIO(buf.tobytes()), "image/jpeg")},
+            headers={"X-Owner-Id": "forged-owner"},
         )
     finally:
         object.__setattr__(
@@ -95,7 +151,62 @@ def test_analyze_database_failure_returns_no_analysis_id(monkeypatch):
     assert persist.await_args.kwargs["content_type"] == "image/jpeg"
     assert persist.await_args.kwargs["width"] == 200
     assert persist.await_args.kwargs["height"] == 200
-    upload.assert_not_called()
+    assert persist.await_args.kwargs["owner_id"] is None
+    upload.assert_not_awaited()
+
+
+def test_analyze_uses_verified_owner_not_x_owner_header(monkeypatch):
+    from backend.app.settings import settings
+
+    secret = "analysis-test-secret-key-at-least-32-bytes"
+    monkeypatch.setattr(settings, "auth_jwt_secret", SecretStr(secret))
+    monkeypatch.setattr(settings, "auth_jwt_issuer", "analysis-test-issuer")
+    monkeypatch.setattr(settings, "auth_jwt_audience", "analysis-test-api")
+    now = datetime.utcnow()
+    token = jwt.encode(
+        {
+            "sub": "verified-owner",
+            "roles": [],
+            "iss": "analysis-test-issuer",
+            "aud": "analysis-test-api",
+            "iat": now,
+            "exp": now + timedelta(minutes=5),
+        },
+        secret,
+        algorithm="HS256",
+    )
+
+    original_persistence_enabled = app_module.settings.persistence_enabled
+    object.__setattr__(app_module.settings, "persistence_enabled", True)
+    persist = AsyncMock(return_value=True)
+    upload = AsyncMock()
+    monkeypatch.setattr(app_module, "persist_analysis", persist)
+    monkeypatch.setattr(app_module, "persist_retained_upload", upload)
+    app_module.limiter._storage.reset()
+
+    image = Image.fromarray(np.zeros((32, 32, 3), dtype=np.uint8), "RGB")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+
+    try:
+        response = client.post(
+            "/api/v1/analyze",
+            files={"file": ("sample.png", io.BytesIO(buffer.getvalue()), "image/png")},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Owner-Id": "forged-owner",
+            },
+        )
+    finally:
+        object.__setattr__(
+            app_module.settings, "persistence_enabled", original_persistence_enabled
+        )
+
+    assert response.status_code == 200
+    assert response.json()["persisted"] is True
+    assert response.json()["id"] is not None
+    assert persist.await_args.kwargs["owner_id"] == "verified-owner"
+    upload.assert_awaited_once()
 
 
 def test_predict_compatibility_alias_is_diagnostic_only():

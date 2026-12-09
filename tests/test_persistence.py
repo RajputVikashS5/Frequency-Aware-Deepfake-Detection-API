@@ -210,31 +210,38 @@ def test_persist_analysis_reports_db_errors():
     assert persisted is False
 
 
-def test_retained_upload_is_not_scheduled_when_retention_is_off():
-    from backend.app.persistence_service import spawn_retained_upload
+def test_retained_upload_is_not_attempted_when_retention_is_off():
+    from backend.app.persistence_service import persist_retained_upload
 
     settings = fake_settings(persistence_enabled=True, retain_uploads_default=False)
 
-    with patch("backend.app.persistence_service.build_store") as mock_build:
-        spawn_retained_upload(
+    async def run_upload():
+        await persist_retained_upload(
             analysis_id="test-id",
             filename="test.jpg",
             content_bytes=b"fake bytes",
             content_type="image/jpeg",
             settings=settings,
         )
+
+    with patch("backend.app.persistence_service.build_store") as mock_build:
+        asyncio.run(run_upload())
     mock_build.assert_not_called()
 
 
 def test_persist_retained_upload_stores_image():
-    """Retained upload writes to the object store independently of DB writes."""
+    """Artifact metadata is committed only after the object upload succeeds."""
     from backend.app.persistence_service import persist_retained_upload
 
     settings = fake_settings(persistence_enabled=True, retain_uploads_default=True)
 
     mock_store = AsyncMock()
+    mock_session_context = AsyncMock()
+    mock_create_artifact = AsyncMock()
     with (
         patch("backend.app.persistence_service.build_store", return_value=mock_store),
+        patch("backend.app.db.repository.create_artifact", mock_create_artifact),
+        patch("backend.app.db.session.SessionLocal", return_value=mock_session_context),
     ):
         asyncio.run(persist_retained_upload(
             analysis_id="retained-id",
@@ -242,6 +249,8 @@ def test_persist_retained_upload_stores_image():
             content_bytes=b"fake image bytes",
             content_type="image/png",
             settings=settings,
+            width=640,
+            height=480,
         ))
     mock_store.put.assert_called_once()
     key, data, _content_type = mock_store.put.call_args.args
@@ -249,9 +258,16 @@ def test_persist_retained_upload_stores_image():
     assert "retained-id" in key
     assert data == b"fake image bytes"
     assert mock_store.put.call_args.args[2] == "image/png"
+    session = mock_session_context.__aenter__.return_value
+    artifact = mock_create_artifact.await_args.kwargs
+    assert artifact["analysis_id"] == "retained-id"
+    assert artifact["storage_backend"] == "s3"
+    assert artifact["width"] == 640
+    assert artifact["height"] == 480
+    session.commit.assert_awaited_once()
 
 
-def test_analysis_and_retained_artifact_metadata_share_a_transaction():
+def test_analysis_record_does_not_create_artifact_before_upload():
     pytest.importorskip("sqlalchemy")
     from backend.app.persistence_service import persist_analysis
 
@@ -259,11 +275,9 @@ def test_analysis_and_retained_artifact_metadata_share_a_transaction():
     settings = fake_settings(persistence_enabled=True, retain_uploads_default=True)
     mock_session_context = AsyncMock()
     mock_create_analysis = AsyncMock()
-    mock_create_artifact = AsyncMock()
 
     with (
         patch("backend.app.db.repository.create_analysis", mock_create_analysis),
-        patch("backend.app.db.repository.create_artifact", mock_create_artifact),
         patch(
             "backend.app.db.session.SessionLocal",
             return_value=mock_session_context,
@@ -286,15 +300,6 @@ def test_analysis_and_retained_artifact_metadata_share_a_transaction():
     assert persisted is True
     session = mock_session_context.__aenter__.return_value
     assert mock_create_analysis.await_args.args[0] is session
-    assert mock_create_artifact.await_args.args[0] is session
-    artifact = mock_create_artifact.await_args.kwargs
-    assert artifact["analysis_id"] == "retained-id"
-    assert artifact["artifact_type"] == "uploaded_image"
-    assert artifact["storage_backend"] == "s3"
-    assert artifact["storage_key"].endswith("test_image.jpg")
-    assert artifact["content_type"] == "image/webp"
-    assert artifact["width"] == 640
-    assert artifact["height"] == 480
     session.commit.assert_awaited_once()
 
 
@@ -314,7 +319,33 @@ def test_retained_upload_failure_is_logged_and_does_not_raise(caplog):
             settings=settings,
         ))
 
-    assert "was committed, but retained image upload failed" in caplog.text
+    assert "Retained image persistence failed" in caplog.text
+    mock_store.delete.assert_not_awaited()
+
+
+def test_retained_upload_is_deleted_when_metadata_commit_fails():
+    from backend.app.persistence_service import persist_retained_upload
+
+    settings = fake_settings(persistence_enabled=True, retain_uploads_default=True)
+    mock_store = AsyncMock()
+    mock_session_context = AsyncMock()
+    mock_session_context.__aenter__.return_value.commit.side_effect = RuntimeError("db down")
+
+    with (
+        patch("backend.app.persistence_service.build_store", return_value=mock_store),
+        patch("backend.app.db.repository.create_artifact", new_callable=AsyncMock),
+        patch("backend.app.db.session.SessionLocal", return_value=mock_session_context),
+    ):
+        asyncio.run(persist_retained_upload(
+            analysis_id="retained-id",
+            filename="test_image.jpg",
+            content_bytes=b"fake image bytes",
+            content_type="image/jpeg",
+            settings=settings,
+        ))
+
+    mock_store.put.assert_awaited_once()
+    mock_store.delete.assert_awaited_once()
 
 
 def test_register_model_versions_with_missing_checkpoints():

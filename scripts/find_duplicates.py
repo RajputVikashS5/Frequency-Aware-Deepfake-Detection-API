@@ -127,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
             REPO_ROOT / "jupyter-project" / ".venv",
             REPO_ROOT / "notebooks",
         )
-        if root.resolve() == output_path or root.resolve() in output_path.parents:
+        if args.image_folder.resolve() == output_path or args.image_folder.resolve() in output_path.parents:
             raise ValueError("Duplicate reports cannot be written inside the scanned image folder")
         if any(
             output_path == protected.resolve()

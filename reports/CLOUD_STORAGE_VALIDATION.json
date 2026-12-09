@@ -1,0 +1,36 @@
+{
+  "target": "Supabase PostgreSQL, managed TLS Redis, Cloudflare R2",
+  "implementation_status": "local_changes_validated_external_services_blocked",
+  "local_validation": {
+    "command": "python -m pytest tests/test_settings.py tests/test_cloud_hardening.py tests/test_health.py tests/test_persistence.py tests/test_redis_rate_limiting.py tests/test_storage_layer.py tests/test_r2_artifacts.py tests/test_r2_verify.py tests/test_service_storage.py -q",
+    "result": "passed",
+    "passed": 151,
+    "skipped": 1,
+    "failed": 0,
+    "warnings": 5
+  },
+  "services": {
+    "supabase_postgresql": {
+      "status": "blocked",
+      "detail": "No Supabase connection details are configured. The previous read-only probe used the configured Neon endpoint and failed during DNS resolution."
+    },
+    "managed_redis": {
+      "status": "unavailable",
+      "detail": "The previous read-only PING probe failed with a connection error."
+    },
+    "application_r2": {
+      "status": "not_configured",
+      "detail": "The application object-store configuration pointed to local MinIO; R2 application-bucket credentials were not verified."
+    },
+    "dataset_r2": {
+      "status": "not_verified",
+      "detail": "The configured endpoint has the Cloudflare R2 URL shape, but bucket access was not tested."
+    }
+  },
+  "operations_not_performed": [
+    "Database migrations or role/grant changes",
+    "R2 object creation, upload, or deletion",
+    "Remote model-checkpoint downloads"
+  ],
+  "secret_values_in_report": false
+}

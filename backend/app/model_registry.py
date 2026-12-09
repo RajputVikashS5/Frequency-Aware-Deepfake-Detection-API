@@ -134,11 +134,23 @@ class _CheckpointInference:
             self._error = str(exc)
             self._error_at = time.monotonic()
 
+    def _positive_label(self) -> str:
+        """Positive-class verdict label, consistent with RGB inference.
+
+        The FFT and fusion adapters must emit the same task-specific labels as
+        ``RGBBaselineInference`` so the task-level verdict aggregation can count
+        them: ``likely_ai_generated`` for the AI-generated task and
+        ``likely_manipulated`` for the face-manipulation task.
+        """
+        if self.task in {"cifake", "ai_generated_vs_real"}:
+            return "likely_ai_generated"
+        return "likely_manipulated"
+
     def _result(self, logits: torch.Tensor, started: float, image_bytes: bytes) -> InferenceResult:
         probabilities = torch.softmax(logits / self.temperature, dim=1)[0]
         real_probability = float(probabilities[0].item())
         fake_probability = float(probabilities[1].item())
-        prediction = "likely_manipulated" if fake_probability >= self.threshold else "likely_real"
+        prediction = self._positive_label() if fake_probability >= self.threshold else "likely_real"
         from PIL import Image
         import io
 

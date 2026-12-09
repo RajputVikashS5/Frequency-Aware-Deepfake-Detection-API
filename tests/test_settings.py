@@ -6,6 +6,7 @@ installed.
 """
 
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -15,7 +16,12 @@ pytest.importorskip("pydantic_settings", reason="pydantic-settings not installed
 
 from pydantic import SecretStr, ValidationError  # noqa: E402
 
-from backend.app.settings import Settings, get_settings  # noqa: E402
+from backend.app.settings import (  # noqa: E402
+    Settings,
+    build_database_settings,
+    build_settings,
+    get_settings,
+)
 from backend.app.db_validators import validate_database_url_scheme  # noqa: E402
 
 DEV = "dev"
@@ -52,13 +58,96 @@ def test_settings_defaults_in_dev():
     ),
 )
 def test_settings_builds_with_secret_database_url_in_dev_and_prod(app_env, database_url):
-    settings = _build({"APP_ENV": app_env, "DATABASE_URL": database_url})
+    values = {"APP_ENV": app_env, "DATABASE_URL": database_url}
+    if app_env != DEV:
+        values.update(
+            {
+                "S3_ENABLED": "true",
+                "S3_BUCKET_NAME": "test-bucket",
+                "S3_REGION": "us-east-1",
+                "FILE_STORAGE_TYPE": "s3",
+            }
+        )
+    settings = _build(values)
 
     assert settings.app_env == app_env
     assert isinstance(settings.database_url, SecretStr)
     assert settings.database_url.get_secret_value() == database_url.replace(
         "postgresql://", "postgresql+asyncpg://", 1
     )
+
+
+def test_legacy_config_is_a_view_of_canonical_settings():
+    from backend.app.config import Settings as LegacySettings
+    from backend.app.config import settings as legacy_settings
+    from backend.app.settings import get_settings
+
+    assert LegacySettings is Settings
+    assert legacy_settings._settings is get_settings()
+
+
+def test_production_settings_ignore_dotenv_and_use_injected_environment(
+    tmp_path, monkeypatch
+):
+    from backend.app.db_validators import (
+        _env_file_for_app_env,
+        load_env_if_dev,
+    )
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "S3_BUCKET_NAME=dotenv-only-bucket\n"
+        "REDIS_URL=redis://dotenv-only:6379/0\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    injected_database_url = "postgresql://service_user:service_pass@db.internal:5432/app"
+
+    with patch.dict(
+        os.environ,
+        {
+            "APP_ENV": "prod",
+            "DATABASE_URL": injected_database_url,
+            "S3_ENABLED": "true",
+            "S3_BUCKET_NAME": "injected-bucket",
+            "S3_REGION": "us-east-1",
+            "FILE_STORAGE_TYPE": "s3",
+        },
+        clear=True,
+    ):
+        assert _env_file_for_app_env() is None
+        assert load_env_if_dev(env_file) == {}
+        production_settings = Settings()
+        built_settings = build_settings()
+        database_settings = build_database_settings()
+
+    expected_database_url = (
+        "postgresql+asyncpg://service_user:service_pass@db.internal:5432/app"
+    )
+    for configured in (production_settings, built_settings):
+        assert configured.database_url.get_secret_value() == expected_database_url
+        assert configured.s3_bucket_name == "injected-bucket"
+        assert configured.redis_url.get_secret_value() == ""
+    assert database_settings.database_url.get_secret_value() == expected_database_url
+
+
+def test_env_example_matches_local_compose_configuration():
+    example_path = Path(__file__).resolve().parents[1] / ".env.example"
+    content = example_path.read_text(encoding="utf-8")
+    active_keys = [
+        line.partition("=")[0]
+        for line in content.splitlines()
+        if line.strip() and not line.lstrip().startswith("#") and "=" in line
+    ]
+
+    assert active_keys.count("S3_ENDPOINT_URL") == 1
+    assert active_keys.count("S3_ACCESS_KEY_ID") == 1
+    assert active_keys.count("S3_SECRET_ACCESS_KEY") == 1
+    assert "localhost:5433" in content
+    assert "localhost:9100" in content
+    assert "DATABASE_SSL_MODE=disable" in content
+    assert "PERSISTENCE_ENABLED=false" in content
+    assert "RETAIN_UPLOADS_DEFAULT=false" in content
 
 
 @pytest.mark.parametrize(
@@ -239,7 +328,18 @@ def test_numeric_limits_have_sane_defaults():
     s = _build({"APP_ENV": DEV, "DATABASE_URL": DEFAULT_DB_URL})
     assert s.max_upload_bytes == 10 * 1024 * 1024
     assert s.max_image_width == 8192
-    assert s.database_pool_size == 20
-    assert s.database_max_overflow == 10
-    assert s.database_pool_recycle == 3600
+    assert s.database_pool_size == 5
+    assert s.database_max_overflow == 5
+    assert s.database_pool_recycle == 1800
     assert s.metadata_retention_days == 30
+
+
+def test_remote_dev_database_requires_verified_tls():
+    with pytest.raises(ValidationError, match="only allowed for a local dev database"):
+        _build(
+            {
+                "APP_ENV": DEV,
+                "DATABASE_URL": "postgresql://user:pass@managed-db.example:5432/app",
+                "DATABASE_SSL_MODE": "disable",
+            }
+        )

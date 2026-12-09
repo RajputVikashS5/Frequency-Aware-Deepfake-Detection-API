@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
-from sqlalchemy import func, and_, desc
+from sqlalchemy import Integer, func, and_, desc
 from sqlalchemy.orm import Session
 
 from .database import (

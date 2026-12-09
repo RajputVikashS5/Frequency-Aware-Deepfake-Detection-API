@@ -11,6 +11,7 @@ import boto3
 from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError
 
 from .config import Settings, settings
+from .settings import _plain_secret
 
 REQUIRED_FIELDS = (
     "R2_ENABLED",
@@ -86,8 +87,8 @@ def validate_configuration(config: Settings = settings) -> None:
     values = {
         "R2_ACCOUNT_ID": config.r2_account_id,
         "R2_BUCKET": config.r2_bucket,
-        "R2_ACCESS_KEY_ID": config.r2_access_key_id,
-        "R2_SECRET_ACCESS_KEY": config.r2_secret_access_key,
+        "R2_ACCESS_KEY_ID": _plain_secret(config.r2_access_key_id),
+        "R2_SECRET_ACCESS_KEY": _plain_secret(config.r2_secret_access_key),
         "R2_ENDPOINT_URL": config.r2_endpoint_url,
     }
     missing = [name for name, value in values.items() if not value.strip()]
@@ -160,8 +161,8 @@ def verify_r2(
             "s3",
             endpoint_url=config.r2_endpoint_url,
             region_name="auto",
-            aws_access_key_id=config.r2_access_key_id,
-            aws_secret_access_key=config.r2_secret_access_key,
+            aws_access_key_id=_plain_secret(config.r2_access_key_id),
+            aws_secret_access_key=_plain_secret(config.r2_secret_access_key),
         )
     try:
         client.head_bucket(Bucket=config.r2_bucket)

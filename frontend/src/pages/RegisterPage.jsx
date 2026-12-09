@@ -3,6 +3,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, CheckCircle2, Mail, Lock, Eye, EyeOff, Loader2, Check, X } from 'lucide-react';
 import PageLayout from '../components/layout/PageLayout';
 import { authService } from '../services/authService';
+import { appConfig } from '../config/appConfig';
+import GoogleSignInButton from '../components/auth/GoogleSignInButton';
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -19,12 +21,62 @@ export default function RegisterPage() {
   const [errorBanner, setErrorBanner] = useState('');
   const [loading, setLoading] = useState(false);
 
+  const handleGoogleCredential = async (credential) => {
+    if (loading) return;
+    setErrorBanner('');
+    setLoading(true);
+    try {
+      await authService.loginWithGoogle(credential);
+      navigate('/analyze');
+    } catch (loginError) {
+      setErrorBanner(loginError.message || 'Google sign-in failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   // Password strength checks
   const passwordCriteria = [
     { label: 'At least 8 characters', met: form.password.length >= 8 },
     { label: 'Contains a number (0-9)', met: /\d/.test(form.password) },
     { label: 'Contains uppercase letter or symbol', met: /[A-Z!@#$%^&*(),.?":{}|<>]/.test(form.password) },
   ];
+
+  if (!appConfig.isDemoMode) {
+    return (
+      <PageLayout maxWidth="max-w-md">
+        <div className="rounded-2xl border border-border bg-card p-6 sm:p-8 shadow-xl">
+          <h1 className="text-2xl font-bold text-slate-100">Account Registration</h1>
+          <p className="mt-4 text-sm leading-relaxed text-slate-400">
+            Create an account or sign in securely with Google. The API exchanges your verified Google identity
+            token for a short-lived bearer token.
+          </p>
+          {errorBanner && (
+            <div
+              role="alert"
+              className="mt-5 rounded-lg border border-red-800/60 bg-red-950/30 px-3.5 py-2.5 text-xs text-red-300"
+            >
+              {errorBanner}
+            </div>
+          )}
+          <div className="mt-6">
+            <GoogleSignInButton
+              disabled={loading}
+              onCredential={handleGoogleCredential}
+              onError={setErrorBanner}
+            />
+          </div>
+          <Link
+            to="/login"
+            className="mt-6 inline-flex items-center gap-1.5 text-sm font-semibold text-accent-cyan underline"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Sign in another way
+          </Link>
+        </div>
+      </PageLayout>
+    );
+  }
 
   const validate = () => {
     const newErrors = {};

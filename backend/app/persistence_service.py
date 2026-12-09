@@ -1,6 +1,6 @@
 """Persistence service for the storage layer (Task 16).
 
-Provides two entry points:
+Provides persistence and model-version operations:
 
 - ``load_model_versions()``: called at application startup when
   ``persistence_enabled=True``. It safely loads configured checkpoints,
@@ -14,8 +14,8 @@ Provides two entry points:
 - ``persist_analysis()``: commits the ``Analysis`` record before the API
   response is returned. It reports database failures so the response cannot
   claim persistence or expose an ID for a missing row.
-- ``spawn_retained_upload()``: schedules the optional image upload after the
-  row is committed. Upload failures are logged and do not undo the row.
+- ``persist_retained_upload()``: uploads an optional image before committing
+  its artifact metadata, deleting the object if metadata persistence fails.
 
 The DB dependencies (sqlalchemy, db.session, db.repository) are imported
 lazily inside the functions that use them so this module can be imported
@@ -25,7 +25,6 @@ is False the lazy imports are never executed and no DB work happens.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import logging
 import uuid
@@ -42,7 +41,6 @@ except ModuleNotFoundError:
     from training.checkpoint_io import checkpoint_metadata, load_checkpoint
 
 logger = logging.getLogger(__name__)
-_retained_upload_tasks: set[asyncio.Task[None]] = set()
 
 
 class CheckpointLoadError(RuntimeError):
@@ -303,10 +301,9 @@ async def persist_analysis(
     content_bytes: bytes,
     settings: Any,
 ) -> bool:
-    """Commit an Analysis row and optional upload metadata in one transaction."""
+    """Commit an Analysis row in one transaction."""
     try:
         from .db.repository import create_analysis
-        from .db.repository import create_artifact
         from .db.session import SessionLocal
 
         fields = _analysis_record_fields(
@@ -323,38 +320,12 @@ async def persist_analysis(
                 analysis_id=analysis_id,
                 **fields,
             )
-            if settings.retain_uploads_default:
-                configured_backend = (
-                    getattr(settings, "file_storage_type", "s3") or "s3"
-                ).strip().lower()
-                storage_backend = "s3" if configured_backend == "hybrid" else configured_backend
-                if storage_backend not in {"s3", "local"}:
-                    raise ValueError(
-                        f"Unsupported artifact storage backend {storage_backend!r}"
-                    )
-                await create_artifact(
-                    session,
-                    analysis_id=analysis_id,
-                    artifact_type="uploaded_image",
-                    storage_backend=storage_backend,
-                    storage_key=image_key(
-                        owner_id=owner_id or "anonymous",
-                        analysis_id=analysis_id,
-                        filename=response.metadata.filename,
-                    ),
-                    content_type=content_type,
-                    width=width,
-                    height=height,
-                    filesize_bytes=len(content_bytes),
-                    description="Original uploaded image",
-                )
             await session.commit()
     except Exception as exc:
         logger.warning(
-            "Failed to commit Analysis row %s; response will not include its ID: %s: %s",
+            "Failed to commit Analysis row %s; response will not include its ID (%s)",
             analysis_id,
             type(exc).__name__,
-            exc,
         )
         return False
 
@@ -368,47 +339,65 @@ async def persist_retained_upload(
     content_type: str,
     settings: Any,
     owner_id: Optional[str] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
 ) -> None:
-    """Upload a retained image without changing the committed Analysis row."""
-    try:
-        store = build_store(settings)
-        key = image_key(
-            owner_id=owner_id or "anonymous",
-            analysis_id=analysis_id,
-            filename=filename,
-        )
-        await store.put(key, content_bytes, content_type)
-        logger.info("Stored uploaded image for analysis %s", analysis_id)
-    except Exception as exc:
-        logger.warning(
-            "Analysis %s was committed, but retained image upload failed: %s: %s",
-            analysis_id,
-            type(exc).__name__,
-            exc,
-        )
-
-
-def spawn_retained_upload(
-    analysis_id: str,
-    filename: str,
-    content_bytes: Optional[bytes],
-    content_type: str,
-    settings: Any,
-    owner_id: Optional[str] = None,
-) -> None:
-    """Schedule an optional retained-image upload after its Analysis row commits."""
-    if not settings.retain_uploads_default or content_bytes is None:
+    """Upload a retained image and record metadata only after the upload."""
+    if not settings.retain_uploads_default:
         return
 
-    task = asyncio.create_task(
-        persist_retained_upload(
-            analysis_id,
-            filename,
-            content_bytes,
-            content_type,
-            settings,
-            owner_id=owner_id,
-        )
+    store = None
+    uploaded = False
+    key = image_key(
+        owner_id=owner_id or "anonymous",
+        analysis_id=analysis_id,
+        filename=filename,
     )
-    _retained_upload_tasks.add(task)
-    task.add_done_callback(_retained_upload_tasks.discard)
+    try:
+        store = build_store(settings)
+        await store.put(key, content_bytes, content_type)
+        uploaded = True
+
+        configured_backend = (
+            getattr(settings, "file_storage_type", "s3") or "s3"
+        ).strip().lower()
+        storage_backend = "s3" if configured_backend == "hybrid" else configured_backend
+        if storage_backend not in {"s3", "local"}:
+            raise ValueError(
+                f"Unsupported artifact storage backend {storage_backend!r}"
+            )
+
+        from .db.repository import create_artifact
+        from .db.session import SessionLocal
+
+        async with SessionLocal() as session:
+            await create_artifact(
+                session,
+                analysis_id=analysis_id,
+                artifact_type="uploaded_image",
+                storage_backend=storage_backend,
+                storage_key=key,
+                content_type=content_type,
+                width=width,
+                height=height,
+                filesize_bytes=len(content_bytes),
+                description="Original uploaded image",
+            )
+            await session.commit()
+
+        logger.info("Stored uploaded image for analysis %s", analysis_id)
+    except Exception as exc:
+        if store is not None and uploaded:
+            try:
+                await store.delete(key)
+            except Exception as cleanup_exc:
+                logger.error(
+                    "Retained image cleanup failed for analysis %s (%s)",
+                    analysis_id,
+                    type(cleanup_exc).__name__,
+                )
+        logger.warning(
+            "Retained image persistence failed for analysis %s (%s)",
+            analysis_id,
+            type(exc).__name__,
+        )

@@ -1,8 +1,9 @@
 import axios from 'axios';
 import { appConfig } from '../config/appConfig';
+import { authService } from './authService';
 
 /**
- * Pre-configured Axios instance for future FastAPI backend calls.
+ * Pre-configured Axios instance for FastAPI backend calls.
  */
 export const apiClient = axios.create({
   baseURL: appConfig.apiBaseUrl,
@@ -10,6 +11,18 @@ export const apiClient = axios.create({
   headers: {
     'Accept': 'application/json',
   },
+});
+
+apiClient.interceptors.request.use((config) => {
+  const token = authService.getToken();
+  if (token) {
+    if (typeof config.headers?.set === 'function') {
+      config.headers.set('Authorization', `Bearer ${token}`);
+    } else {
+      config.headers = { ...config.headers, Authorization: `Bearer ${token}` };
+    }
+  }
+  return config;
 });
 
 apiClient.interceptors.response.use(

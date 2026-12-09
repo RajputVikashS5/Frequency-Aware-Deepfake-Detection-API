@@ -1,5 +1,3 @@
-from dataclasses import replace
-
 import pytest
 from botocore.exceptions import ClientError
 
@@ -9,17 +7,14 @@ from backend.app.r2_verify import R2VerificationError, dataset_prefixes, verify_
 
 
 def config(**changes):
-    return replace(
-        Settings(
-            r2_enabled=True,
-            r2_account_id="account123",
-            r2_bucket="deepfake",
-            r2_access_key_id="access",
-            r2_secret_access_key="secret",
-            r2_endpoint_url="https://account123.r2.cloudflarestorage.com",
-        ),
-        **changes,
-    )
+    return Settings(
+        r2_enabled=True,
+        r2_account_id="account123",
+        r2_bucket="deepfake",
+        r2_access_key_id="access",
+        r2_secret_access_key="secret",
+        r2_endpoint_url="https://account123.r2.cloudflarestorage.com",
+    ).model_copy(update=changes)
 
 
 class ReadOnlyClient:
@@ -92,7 +87,10 @@ def test_dataset_cli_accepts_faceforensicspp(monkeypatch):
 
 def test_missing_configuration_fails_without_client_calls():
     with pytest.raises(R2VerificationError, match="R2_ENABLED"):
-        verify_r2(replace(config(), r2_enabled=False), client=ReadOnlyClient())
+        verify_r2(
+            config().model_copy(update={"r2_enabled": False}),
+            client=ReadOnlyClient(),
+        )
 
 
 def test_invalid_credentials_are_distinguished():

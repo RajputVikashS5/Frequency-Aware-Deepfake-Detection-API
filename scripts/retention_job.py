@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""Retention job: delete ``Analysis`` records older than ``METADATA_RETENTION_DAYS``.
+"""Retention job: delete expired analysis rows and their stored objects.
 
-This script is the source of truth for data retention. It is safe to run
-twice (idempotent): a second run finds no expired rows and writes another
+This script is the source of truth for data retention. It deletes artifact
+objects before database rows and is safe to retry after partial object cleanup.
+A second successful run finds no expired rows and writes another
 ``retention.run_complete`` audit entry with ``deleted_count=0``.
 
 Do NOT schedule this job automatically — it must be run deliberately by an

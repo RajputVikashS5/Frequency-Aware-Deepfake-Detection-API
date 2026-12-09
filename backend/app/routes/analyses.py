@@ -19,6 +19,7 @@ Security rules:
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -44,6 +45,23 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["analyses"])
 
 
+def _require_uuid(analysis_id: str) -> str:
+    """Return ``analysis_id`` if it is a valid UUID, else raise 404.
+
+    The ``Analysis.id`` column is a UUID. A non-UUID path value (e.g. a
+    client-side ``active-...`` handle that was never persisted) must map to
+    404 instead of a 500 from the database rejecting the cast.
+    """
+    try:
+        uuid.UUID(analysis_id)
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Analysis {analysis_id!r} not found",
+        )
+    return analysis_id
+
+
 def _serialize_artifact(artifact) -> dict:
     return {
         "id": artifact.id,
@@ -66,6 +84,7 @@ def _serialize_analysis(analysis) -> dict:
         "input_sha256": analysis.input_sha256,
         "input_width": analysis.input_width,
         "input_height": analysis.input_height,
+        "input_filesize_kb": getattr(analysis, "input_filesize_kb", None),
         "input_content_type": analysis.input_content_type,
         "prediction": analysis.prediction,
         "score": analysis.score,
@@ -133,6 +152,7 @@ async def get_history_detail(
     Returns 404 if the record does not exist OR if it belongs to someone
     else (owner isolation: never returns 403).
     """
+    _require_uuid(analysis_id)
     admin = is_admin(principal)
     if admin:
         record = await get_analysis_for_admin(session, analysis_id)
@@ -169,6 +189,7 @@ async def get_artifact_presigned_url(
     session: AsyncSession = Depends(get_async_session),
 ):
     """Return a short-lived URL for an artifact owned by the caller."""
+    _require_uuid(analysis_id)
     admin = is_admin(principal)
     if admin:
         record = await get_analysis_for_admin(session, analysis_id)
@@ -255,6 +276,7 @@ async def delete_history_item(
     - 404 if not found or belongs to someone else
     - 502 if file deletion from the object store fails (DB row stays)
     """
+    _require_uuid(analysis_id)
     result = await delete_analysis(
         session,
         analysis_id=analysis_id,

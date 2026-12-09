@@ -1,14 +1,14 @@
 """Unit tests for the Task 14B/14C cloud-hardening requirements.
 
 Tests cover:
-1. SSL context construction for verify-full, require, disable (stdlib ssl only).
+1. SSL context construction for verify-full and dev-only disable (stdlib ssl only).
 2. Alembic URL resolver: prefers migration URL, escapes %, refuses in prod
    without a migration URL.
 3. Settings validation matrix (runs when pydantic_settings is installed):
    - prod with local storage rejected
    - prod with sslmode/ssl in URL rejected
    - prod with ssl mode disable rejected
-   - prod with require rejected, staging with require accepted
+   - require rejected in every environment because it disables verification
    - half-set S3 keys rejected
    - prod with role-based S3 (no keys) and verify-full accepted
    - prod with a redis:// URL rejected (must be rediss://)
@@ -49,11 +49,8 @@ def test_ssl_context_verify_full():
 
 
 def test_ssl_context_require():
-    ctx = build_ssl_context("require")
-    assert isinstance(ctx, ssl.SSLContext)
-    # require encrypts but does NOT verify the certificate or hostname.
-    assert ctx.verify_mode == ssl.CERT_NONE
-    assert ctx.check_hostname is False
+    with pytest.raises(ValueError, match="does not verify certificates or hostnames"):
+        build_ssl_context("require")
 
 
 def test_ssl_context_disable():
@@ -64,14 +61,15 @@ def test_ssl_context_disable():
 def test_ssl_context_none_and_empty():
     assert build_ssl_context(None) is None
     assert build_ssl_context("") is None
-    assert build_ssl_context("unknown-mode") is None
+    with pytest.raises(ValueError, match="Unsupported database TLS mode"):
+        build_ssl_context("unknown-mode")
 
 
 def test_ssl_context_case_insensitive():
     ctx = build_ssl_context("VERIFY-FULL")
     assert ctx.verify_mode == ssl.CERT_REQUIRED
-    ctx_req = build_ssl_context("Require")
-    assert ctx_req.verify_mode == ssl.CERT_NONE
+    with pytest.raises(ValueError, match="does not verify certificates or hostnames"):
+        build_ssl_context("Require")
 
 
 # ===========================================================================
@@ -99,15 +97,19 @@ def test_resolve_url_prefers_migration_url_when_set():
     assert url.startswith("postgresql+asyncpg://")
 
 
-def test_resolve_url_escapes_percent_for_alembic_ini():
+def test_resolve_url_preserves_percent_encoded_password():
     url = resolve_migrate_url(
         database_url="postgresql://user:p%40ss@localhost:5432/app",
         migration_database_url="",
         app_env="dev",
     )
-    # The literal % in %40 becomes %%40 so configparser does not mangle it.
-    assert "%%40" in url
-    assert "%40" not in url.replace("%%40", "")
+    # env.py passes the resolved URL directly to the async engine (via
+    # context.configure(url=...) or configuration["sqlalchemy.url"] in a
+    # plain dict), never through configparser string interpolation, so a
+    # percent-encoded password must be preserved as-is. Escaping % to %%
+    # here would corrupt the URL.
+    assert "p%40ss" in url
+    assert "%%" not in url
 
 
 def test_resolve_url_prod_refuses_without_migration_url():
@@ -235,7 +237,7 @@ def test_prod_rejects_ssl_mode_disable():
 
 @skip_without_pydantic_settings
 def test_prod_rejects_ssl_mode_require():
-    with pytest.raises(ValueError, match="database_ssl_mode='require' is allowed only when APP_ENV is 'staging'"):
+    with pytest.raises(ValueError, match="does not verify certificates or hostnames"):
         _build_settings(
             {
                 "APP_ENV": "prod",
@@ -246,16 +248,15 @@ def test_prod_rejects_ssl_mode_require():
 
 
 @skip_without_pydantic_settings
-def test_staging_accepts_ssl_mode_require():
-    s = _build_settings(
-        {
-            "APP_ENV": "staging",
-            "DATABASE_URL": "postgresql://real_user:real_pass@db.internal:5432/app",
-            "DATABASE_SSL_MODE": "require",
-        }
-    )
-    assert s.app_env == "staging"
-    assert s.effective_ssl_mode == "require"
+def test_staging_rejects_ssl_mode_require():
+    with pytest.raises(ValueError, match="does not verify certificates or hostnames"):
+        _build_settings(
+            {
+                "APP_ENV": "staging",
+                "DATABASE_URL": "postgresql://real_user:real_pass@db.internal:5432/app",
+                "DATABASE_SSL_MODE": "require",
+            }
+        )
 
 
 @skip_without_pydantic_settings
@@ -304,6 +305,27 @@ def test_prod_role_based_s3_accepted():
     assert s.s3_default_chain() is True
     assert s.s3_keys_static() is False
     assert s.effective_ssl_mode == "verify-full"
+
+
+@skip_without_pydantic_settings
+def test_prod_cloudflare_r2_rejects_placeholder_credentials():
+    with pytest.raises(ValueError, match="Cloudflare R2 application storage requires"):
+        _build_settings(
+            {
+                "APP_ENV": "prod",
+                "DATABASE_URL": "postgresql://real_user:real_pass@db.internal:5432/app",
+                "DATABASE_SSL_MODE": "verify-full",
+                "S3_ENABLED": "true",
+                "S3_BUCKET_NAME": "prod-app-bucket",
+                "S3_REGION": "auto",
+                "S3_ENDPOINT_URL": (
+                    "https://account-id.r2.cloudflarestorage.com"
+                ),
+                "S3_ACCESS_KEY_ID": "YOUR_R2_ACCESS_KEY_ID",
+                "S3_SECRET_ACCESS_KEY": "YOUR_R2_SECRET_ACCESS_KEY",
+                "FILE_STORAGE_TYPE": "s3",
+            }
+        )
 
 
 @skip_without_pydantic_settings
@@ -435,12 +457,15 @@ def test_non_dev_loads_no_env_file(tmp_path, monkeypatch):
         {
             "APP_ENV": "staging",
             "DATABASE_URL": "postgresql://user:pass@staging-db:5432/app",
-            "DATABASE_SSL_MODE": "require",
-            # S3_BUCKET_NAME is NOT in env; if .env were read it would be 'canary-bucket-from-file'
+            "DATABASE_SSL_MODE": "verify-full",
+            "S3_ENABLED": "true",
+            "S3_BUCKET_NAME": "staging-bucket",
+            "S3_REGION": "us-east-1",
+            "FILE_STORAGE_TYPE": "s3",
+            # The process value must win over the canary in the .env file.
         }
     )
-    assert s.s3_bucket_name != "canary-bucket-from-file"
-    assert s.s3_bucket_name == ""
+    assert s.s3_bucket_name == "staging-bucket"
 
 
 # ===========================================================================
@@ -501,21 +526,25 @@ def test_env_py_imports_cleanly_without_storage_variables():
 @skip_without_pydantic_settings
 @skip_without_sqlalchemy
 @skip_without_alembic
-def test_migration_ssl_connect_args_in_staging():
-    """D2: Migration engine connect_args in staging contains a verifying SSL context."""
-    from backend.migrations.env import _ssl_connect_args
+def test_migration_ssl_context_uses_verifying_settings():
+    """D2: Staging migrations use a certificate- and hostname-verifying context."""
+    from backend.app.settings import build_database_settings
+    from backend.app.ssl_ctx import build_ssl_context
+
     with patch.dict(
         os.environ,
         {
             "APP_ENV": "staging",
             "DATABASE_URL": "postgresql://user:pass@staging-db:5432/db",
-            "DATABASE_SSL_MODE": "require",
+            "DATABASE_SSL_MODE": "verify-full",
         },
         clear=True,
     ):
-        args = _ssl_connect_args()
-        assert "ssl" in args
-        assert isinstance(args["ssl"], ssl.SSLContext)
+        settings = build_database_settings()
+        context = build_ssl_context(settings.effective_ssl_mode)
+        assert isinstance(context, ssl.SSLContext)
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname is True
 
 
 @skip_without_pydantic_settings
@@ -529,9 +558,11 @@ def test_pooled_endpoint_error_raised_when_packages_missing():
         mock_settings.database_pooled_endpoint = True
         try:
             kwargs = _pooled_endpoint_engine_kwargs()
-            # Packages are installed in this env: verify expected kwargs
-            assert kwargs.get("statement_cache_size") == 0
-            assert "prepared_statement_name" in kwargs
+            # Packages are installed in this env: verify the SQLAlchemy 2.0
+            # asyncpg-dialect option names are present (not the legacy
+            # statement_cache_size / prepared_statement_name spellings).
+            assert kwargs.get("prepared_statement_cache_size") == 0
+            assert "prepared_statement_name_func" in kwargs
         except PooledEndpointError as exc:
             # Packages are missing (as confirmed in this venv): verify error message
             assert "DATABASE_POOLED_ENDPOINT=true requires" in str(exc)

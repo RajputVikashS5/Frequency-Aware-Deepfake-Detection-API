@@ -17,7 +17,7 @@ _repo_root = str(Path(__file__).resolve().parents[2])
 if _repo_root not in sys.path:
     sys.path.insert(0, _repo_root)
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -27,6 +27,7 @@ from PIL import Image, UnidentifiedImageError
 import cv2
 
 from .config import settings
+from .auth import AuthenticatedPrincipal, get_optional_principal
 from .forensics import analyze_image_bytes
 from .model_inference import InferenceResult, RGBBaselineInference
 from .model_registry import (
@@ -54,9 +55,10 @@ from .persistence_service import (
     ModelVersionNotRegisteredError,
     load_model_versions,
     persist_analysis,
-    spawn_retained_upload,
+    persist_retained_upload,
 )
 from .routes.analyses import router as analyses_router
+from .routes.auth import router as auth_router
 
 # Install the secret-redaction log filter on the root logger at startup so no
 # presigned URL, AWS signature/credential/token, or DB user:password leaks
@@ -123,11 +125,16 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown: dispose the async engine cleanly
     if getattr(settings, "persistence_enabled", False):
         from .db.session import dispose_engine
+
         await dispose_engine()
         logger.info("Async database engine disposed")
+
+    from .redis_client import close_redis_client
+
+    close_redis_client()
+    logger.info("Shared Redis client closed")
 
 
 app = FastAPI(
@@ -164,7 +171,7 @@ ai_model_registry = ModelRegistry(
             "fusion", "RGB + FFT Fusion", settings.ai_fusion_model_checkpoint_path, ""
         ),
     },
-    expected_tasks={"cifake"},
+    expected_tasks={"ai_generated_vs_real"},
 )
 deepfake_model_registry = ModelRegistry(
     {
@@ -182,7 +189,7 @@ deepfake_model_registry = ModelRegistry(
             "",
         ),
     },
-    expected_tasks={"faceforensicspp", "forgerynet"},
+    expected_tasks={"face_manipulation"},
 )
 
 # Phase 12: Task registry maps each task to its checkpoint, contract, label map and threshold
@@ -200,7 +207,7 @@ app.add_middleware(
     allow_origins=settings.allowed_frontend_origins,
     allow_credentials=True,
     allow_methods=["GET", "POST"],
-    allow_headers=["Accept", "Content-Type"],
+    allow_headers=["Accept", "Authorization", "Content-Type"],
     # Security: warn about dangerous origins
     # "null" origin comes from file:// URLs - avoid in production
 )
@@ -208,6 +215,7 @@ app.add_middleware(
 
 # Include history routes (Task 17)
 app.include_router(analyses_router)
+app.include_router(auth_router)
 
 
 @app.middleware("http")
@@ -243,13 +251,81 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 
 @app.get("/health", response_model=HealthResponse)
-def health() -> HealthResponse:
+async def health() -> HealthResponse:
+    dependencies: dict[str, str] = {}
+
+    if settings.persistence_enabled:
+        from .db.session import check_db_health
+
+        try:
+            database_health = await asyncio.wait_for(check_db_health(), timeout=5.0)
+            dependencies["postgresql"] = (
+                "connected" if database_health["healthy"] else "unavailable"
+            )
+        except asyncio.TimeoutError:
+            logger.warning("PostgreSQL health check timed out")
+            dependencies["postgresql"] = "unavailable"
+    else:
+        dependencies["postgresql"] = "disabled"
+
+    from .redis_client import redis_client
+
+    if settings.redis_url:
+        if redis_client is None:
+            dependencies["redis"] = "unavailable"
+        else:
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(redis_client.ping),
+                    timeout=1.0,
+                )
+                dependencies["redis"] = "connected"
+            except Exception as exc:
+                logger.warning("Redis health check failed (%s)", type(exc).__name__)
+                dependencies["redis"] = "unavailable"
+    else:
+        dependencies["redis"] = "disabled"
+
+    if settings.s3_enabled:
+        try:
+            from .storage import build_store
+
+            storage_healthy = await asyncio.wait_for(
+                build_store(settings).ping(),
+                timeout=5.0,
+            )
+            dependencies["object_storage"] = (
+                "connected" if storage_healthy else "unavailable"
+            )
+        except Exception as exc:
+            logger.warning("Object storage health check failed (%s)", type(exc).__name__)
+            dependencies["object_storage"] = "unavailable"
+    else:
+        dependencies["object_storage"] = "disabled"
+
+    if settings.r2_enabled:
+        try:
+            from .r2 import R2ArtifactStore
+
+            await asyncio.wait_for(
+                asyncio.to_thread(R2ArtifactStore(settings).verify_connection),
+                timeout=5.0,
+            )
+            dependencies["dataset_storage"] = "connected"
+        except Exception as exc:
+            logger.warning("Dataset storage health check failed (%s)", type(exc).__name__)
+            dependencies["dataset_storage"] = "unavailable"
+    else:
+        dependencies["dataset_storage"] = "disabled"
+
+    degraded = any(value == "unavailable" for value in dependencies.values())
     return HealthResponse(
-        status="ok",
+        status="degraded" if degraded else "ok",
         service="spectraguard-image-deepfake-detector",
         mode="image-forensics",
         version="1.0.0",
         inference_available=inference_model.available,
+        dependencies=dependencies,
     )
 
 
@@ -301,15 +377,20 @@ def _task_detection(
         _model_response(key, model, results.get(key), applicable=applicable)
         for key, model in registry.models.items()
     ]
+    # Count the positive-class verdict per task: the AI task's models emit
+    # ``likely_ai_generated`` (RGB, FFT and fusion all agree), the face task's
+    # emit ``likely_manipulated``. Including the task-specific label keeps the
+    # agreement count correct instead of silently dropping it.
+    positive_label = "likely_ai_generated" if "ai_generated" in task else "likely_manipulated"
     predictions = [
         result.prediction
         for result in results.values()
-        if result.prediction in {"likely_real", "likely_manipulated"}
+        if result.prediction in {"likely_real", positive_label}
     ]
     if not predictions:
         verdict = "NOT APPLICABLE" if not applicable else ("MODEL UNAVAILABLE" if not results else "INCONCLUSIVE")
     else:
-        fake_count = predictions.count("likely_manipulated")
+        fake_count = predictions.count(positive_label)
         real_count = predictions.count("likely_real")
         if fake_count == real_count:
             verdict = "INCONCLUSIVE"
@@ -355,13 +436,19 @@ def _restore_cached_model_results(
     return restored
 
 
-async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
+async def _analyze(
+    file: UploadFile,
+    request: Request,
+    owner_id: Optional[str] = None,
+) -> AnalysisResponse:
     # Task 18: Rate limiting check via Redis (with local fallback)
     client_ip = (
         request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
         or (request.client.host if request.client else "127.0.0.1")
     )
-    allowed, retry_after = rate_limiter.allow(client_ip)
+    # Offload the blocking sync Redis round-trip to a worker thread so the
+    # event loop is not stalled for every concurrent request (STOR-003).
+    allowed, retry_after = await asyncio.to_thread(rate_limiter.allow, client_ip)
     if not allowed:
         raise HTTPException(
             status_code=429,
@@ -400,7 +487,9 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
     model_version_map = getattr(request.app.state, "model_version_map", {})
     model_version_id = model_version_map.get(primary_model_key, primary_model_key)
 
-    cached_inference = result_cache.get(model_version_id, content_sha256)
+    cached_inference = await asyncio.to_thread(
+        result_cache.get, model_version_id, content_sha256
+    )
     if cached_inference is not None:
         ai_model_results = _restore_cached_model_results(
             cached_inference.get("ai_model_results")
@@ -471,8 +560,10 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
             else:
                 message = "Separate AI-generated and deepfake detection tasks completed."
 
-            # Cache the successful inference result
-            result_cache.set(
+            # Cache the successful inference result (offloaded so the blocking
+            # Redis SETEX never stalls the event loop — STOR-003).
+            await asyncio.to_thread(
+                result_cache.set,
                 model_version_id,
                 content_sha256,
                 {
@@ -613,10 +704,9 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
         },
     )
 
-    # Commit the history row before returning. Image retention remains a
-    # separate best-effort task so an object-store outage cannot undo the row.
+    # Commit the history row and artifact metadata before returning. Attempt
+    # image retention afterward so an object-store outage cannot undo the row.
     if persistence_enabled and analysis_id:
-        owner_id = request.headers.get("X-Owner-Id") or None
         model_version_map = getattr(request.app.state, "model_version_map", {})
         response.persisted = await persist_analysis(
             analysis_id=analysis_id,
@@ -630,13 +720,15 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
             settings=settings,
         )
         if response.persisted:
-            spawn_retained_upload(
-                analysis_id=analysis_id,
-                filename=response.metadata.filename,
-                content_bytes=content,
-                content_type=input_content_type,
-                settings=settings,
+            await persist_retained_upload(
+                analysis_id,
+                response.metadata.filename,
+                content,
+                input_content_type,
+                settings,
                 owner_id=owner_id,
+                width=input_width,
+                height=input_height,
             )
         else:
             response.id = None
@@ -646,8 +738,16 @@ async def _analyze(file: UploadFile, request: Request) -> AnalysisResponse:
 
 @app.post("/api/v1/analyze", response_model=AnalysisResponse)
 @limiter.limit("10/minute")  # 10 uploads per minute per IP
-async def analyze_image(request: Request, file: UploadFile = File(...)) -> AnalysisResponse:
-    return await _analyze(file, request)
+async def analyze_image(
+    request: Request,
+    file: UploadFile = File(...),
+    principal: Optional[AuthenticatedPrincipal] = Depends(get_optional_principal),
+) -> AnalysisResponse:
+    return await _analyze(
+        file,
+        request,
+        owner_id=principal.subject if principal is not None else None,
+    )
 
 
 @app.post(
@@ -656,7 +756,15 @@ async def analyze_image(request: Request, file: UploadFile = File(...)) -> Analy
     deprecated=True,
 )
 @limiter.limit("10/minute")
-async def predict_compatibility(request: Request, file: UploadFile = File(...)) -> AnalysisResponse:
+async def predict_compatibility(
+    request: Request,
+    file: UploadFile = File(...),
+    principal: Optional[AuthenticatedPrincipal] = Depends(get_optional_principal),
+) -> AnalysisResponse:
     """Deprecated compatibility alias for /api/v1/analyze."""
 
-    return await _analyze(file, request)
+    return await _analyze(
+        file,
+        request,
+        owner_id=principal.subject if principal is not None else None,
+    )

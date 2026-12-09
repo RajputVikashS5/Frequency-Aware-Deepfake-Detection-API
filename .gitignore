@@ -9,6 +9,7 @@ venv/
 .env
 .env.*
 !.env.example
+!.env.cloud.example
 
 # IDE / editor
 .vscode/
@@ -50,6 +51,11 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 reports/
+!reports/
+reports/*
+!reports/CLOUD_STORAGE_AUDIT.md
+!reports/CLOUD_STORAGE_MIGRATION_REPORT.md
+!reports/CLOUD_STORAGE_VALIDATION.json
 .claude/
 
 # Notebook outputs

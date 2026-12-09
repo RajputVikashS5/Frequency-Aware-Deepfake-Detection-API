@@ -26,9 +26,12 @@ from torchvision.models import ResNet18_Weights, resnet18
 from backend.training.checkpoint_io import load_checkpoint, save_checkpoint
 from backend.training.manifest import validate_row
 from backend.training.training_runtime import (
+    accumulated_optimizer_step,
     autocast_context,
     build_training_controls,
+    effective_batch_size,
     optimizer_step,
+    resolve_training_device,
 )
 from backend.app.input_contract import InputContract
 
@@ -106,6 +109,12 @@ class TrainingConfig:
     source_label_mapping: dict[str, int] | None = None
     normalized_label_mapping: dict[str, int] | None = None
     source_resolution_basis: str | None = None
+    require_cuda: bool = False
+    device_index: int = 0
+    gradient_accumulation_steps: int = 1
+    cuda_max_split_size_mb: int | None = None
+    checkpoint_at_epoch: bool = True
+    checkpoint_at_validation_improvement: bool = True
 
 
 @dataclass(frozen=True)

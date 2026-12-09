@@ -87,17 +87,18 @@ commands recorded for this implementation.
                                 verification            FFT display, and error
                                                         states.
 
-  Browser-local analysis        Reported implemented    Verify CRUD behavior
-  history                                               and explain local-only
-                                                        storage.
+  Authenticated server history  Implemented in frontend Verify owner-scoped
+                                flow; UI flow tests      list/detail/delete,
+                                cover upload-to-delete   and configure the
+                                                        trusted JWT issuer.
 
   Methodology page              Reported implemented    Keep explanations
                                                         image-specific.
 
-  Login/register UI             Previously reported     Add UI-only forms if
-                                missing                 still missing; do not
-                                                        claim real
-                                                        authentication.
+  Live authentication           Bearer-token and        Configure Google
+                                Google sign-in          OAuth client ID and
+                                exchange; API issues    backend JWT signing
+                                its own short-lived JWT settings.
 
   Demo/API service separation   Reported present        Verify demo labels and
                                                         API error behavior.
@@ -135,10 +136,12 @@ Update statuses only after code inspection and relevant checks.
 -   Loading, error, and empty states.
 -   Results page with prediction and score fields when provided.
 -   FFT magnitude-spectrum viewer.
--   Browser-local analysis history.
+-   Authenticated, owner-scoped server analysis history; old browser-local
+    records remain read-only and are not imported.
 -   Downloadable or printable report.
 -   About/methodology page.
--   Login and registration UI if enabled.
+-   Demo sign-in, verified live bearer-token sign-in, and Google sign-in that
+    exchanges a verified Google ID token for a short-lived API JWT.
 -   Explicit demo labels whenever mock data is shown.
 
 ### Research scope
@@ -584,7 +587,12 @@ When running the frontend against the live Python FastAPI backend:
    VITE_API_BASE_URL=http://localhost:8000
    VITE_ENABLE_AUTH=true
    VITE_APP_NAME="ImageForensics AI"
+   VITE_GOOGLE_CLIENT_ID=YOUR_GOOGLE_OAUTH_WEB_CLIENT_ID
    ```
+   Set the matching `GOOGLE_OAUTH_CLIENT_ID` in the backend, along with
+   `AUTH_JWT_SECRET`, `AUTH_JWT_ISSUER`, and `AUTH_JWT_AUDIENCE`. Configure
+   the OAuth web client with your frontend origin; never expose the JWT
+   signing secret in frontend environment variables.
 
 2. **Start the FastAPI Backend**:
    From the repository root with virtual environment activated:

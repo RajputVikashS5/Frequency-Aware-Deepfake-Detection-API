@@ -1,7 +1,7 @@
 import React from 'react';
-import { Search, Filter } from 'lucide-react';
+import { Search } from 'lucide-react';
 
-export default function HistoryFilters({ searchQuery, onSearchChange, activeFilter, onFilterChange, onClearHistory }) {
+export default function HistoryFilters({ searchQuery, onSearchChange, activeFilter, onFilterChange }) {
   return (
     <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 bg-card p-4 rounded-xl border border-border">
       {/* Search Input */}
@@ -16,7 +16,7 @@ export default function HistoryFilters({ searchQuery, onSearchChange, activeFilt
         />
       </div>
 
-      {/* Filter Tabs & Clear Action */}
+      {/* Filter Tabs */}
       <div className="flex items-center space-x-2">
         <div className="flex bg-canvas p-1 rounded-lg border border-border text-xs">
           <button
@@ -54,15 +54,6 @@ export default function HistoryFilters({ searchQuery, onSearchChange, activeFilt
           </button>
         </div>
 
-        {onClearHistory && (
-          <button
-            type="button"
-            onClick={onClearHistory}
-            className="px-3 py-2 text-xs font-medium text-red-400 hover:text-red-300 hover:bg-red-950/20 border border-red-950/50 rounded-lg transition-colors whitespace-nowrap"
-          >
-            Clear History
-          </button>
-        )}
       </div>
     </div>
   );

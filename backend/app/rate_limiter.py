@@ -95,6 +95,11 @@ class LocalRateLimiter:
             dq.append(now)
             return True, 0
 
+    def reset(self) -> None:
+        """Clear all in-memory buckets (used by tests and on config change)."""
+        with self._lock:
+            self._buckets.clear()
+
 
 # ---------------------------------------------------------------------------
 # Redis-backed rate limiter with local fallback
@@ -158,3 +163,12 @@ class RateLimiter:
         # Local fallback
         allowed, retry_after = self._local.allow(client_ip)
         return allowed, retry_after
+
+    def reset(self) -> None:
+        """Clear the local fallback counters.
+
+        Redis state is namespaced and TTL-scoped, so only the in-memory
+        fallback needs explicit clearing. Used by tests to guarantee a clean
+        rate-limit window per test.
+        """
+        self._local.reset()

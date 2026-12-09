@@ -1,8 +1,7 @@
-"""Redis client with short timeouts and optional fallback.
+"""Shared Redis client with bounded connections and short timeouts.
 
 Design invariants:
-- If ``REDIS_URL`` is unset, ``redis_client`` is ``None`` and all callers
-  must fall back to local in-memory behaviour.
+- If ``REDIS_URL`` is unset, ``redis_client`` is ``None``.
 - All operations use a 0.2-second timeout so a slow or unreachable Redis
   never blocks the API event loop.
 - Every key written to Redis carries a TTL (enforced at the key-helper level).
@@ -29,7 +28,7 @@ _SOCKET_TIMEOUT = 0.2
 
 
 def _build_client(redis_url: str):
-    """Build a redis client from the URL.  Returns None on failure."""
+    """Build a lazy Redis client from the URL."""
     # Lazy import so this module works without the redis package
     import redis
 
@@ -40,13 +39,11 @@ def _build_client(redis_url: str):
             socket_timeout=_READ_TIMEOUT,
             socket_keepalive=True,
             decode_responses=True,
+            max_connections=settings.redis_max_connections,
         )
-        # Verify connectivity with a ping (will raise on failure)
-        client.ping()
-        logger.info("Redis client initialised")
         return client
     except Exception as exc:
-        logger.warning("Redis unavailable (%s); using local fallback", exc)
+        logger.warning("Redis client initialization failed (%s)", type(exc).__name__)
         return None
 
 
@@ -56,7 +53,8 @@ def create_redis_client(url: Optional[str] = None):
     ``url`` defaults to ``settings.redis_url``.  Returns ``None`` when the
     URL is empty or the connection cannot be established.
     """
-    url = url or getattr(settings, "redis_url", "")
+    if url is None:
+        url = getattr(settings, "redis_url", "")
     if not url:
         return None
     return _build_client(url)
@@ -64,3 +62,9 @@ def create_redis_client(url: Optional[str] = None):
 
 # Process-wide client (None when Redis is not configured)
 redis_client: Any = create_redis_client()
+
+
+def close_redis_client() -> None:
+    """Close the shared Redis client and its connection pool."""
+    if redis_client is not None:
+        redis_client.close()

@@ -5,15 +5,11 @@ behaviour can be unit-tested without a running database, SQLAlchemy or the
 asyncpg driver.
 
 ``build_ssl_context`` returns an ``ssl.SSLContext`` (or ``None``) for the
-three supported modes:
+supported modes:
 
 - ``verify-full`` — certificate verification ON and hostname checking ON.
   Built from ``ssl.create_default_context(cafile=<ca file or None>)``.
-- ``require``     — encrypts the connection but does NOT verify the
-  certificate (``verify_mode == CERT_NONE`` and ``check_hostname is False``).
 - ``disable``     — no TLS context (returns ``None``).
-
-A ``None``/empty/unknown mode also returns ``None`` (no TLS).
 """
 
 from __future__ import annotations
@@ -26,13 +22,16 @@ def build_ssl_context(mode: Optional[str], ca_file: Optional[str] = None) -> Opt
     """Build an ``ssl.SSLContext`` according to the TLS mode.
 
     * ``verify-full`` — create_default_context with cafile, hostname checking on.
-    * ``require``     — context with check_hostname False and CERT_NONE
-      (encrypts but does not verify the certificate).
-    * ``disable`` / None / unknown — no TLS context.
+    * ``disable`` / None — no TLS context.
+
+    Unknown modes and ``require`` fail closed rather than silently weakening
+    certificate or hostname verification.
     """
     if mode is None:
         return None
     mode = mode.strip().lower()
+    if not mode:
+        return None
 
     if mode == "disable":
         return None
@@ -44,13 +43,12 @@ def build_ssl_context(mode: Optional[str], ca_file: Optional[str] = None) -> Opt
         return ctx
 
     if mode == "require":
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        # check_hostname MUST be set to False before setting verify_mode
-        # to CERT_NONE, otherwise Python raises:
-        # "ValueError: Cannot set verify_mode to CERT_NONE when check_hostname is enabled."
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        return ctx
+        # "require" mode disables certificate verification and hostname checking.
+        # This is insecure for production and must fail closed per the docstring.
+        raise ValueError(
+            f"TLS mode {mode!r} does not verify certificates or hostnames; "
+            "use 'verify-full' instead. For development-only connections to "
+            "cloud databases without local CA certificates, use 'disable'."
+        )
 
-    # Unknown mode -> no TLS.
-    return None
+    raise ValueError(f"Unsupported database TLS mode {mode!r}")

@@ -32,17 +32,56 @@ export default function ResultsPage() {
   const { analysisId } = useParams();
   const navigate = useNavigate();
 
-  const [analysis, setAnalysis] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [sourcePreviewFailed, setSourcePreviewFailed] = useState(false);
+  const [retryKey, setRetryKey] = useState(0);
+  const [analysisLoad, setAnalysisLoad] = useState({
+    analysisId: null,
+    record: null,
+    error: '',
+  });
+  const [previewFailedId, setPreviewFailedId] = useState(null);
+  const [artifactState, setArtifactState] = useState({
+    analysisId: null,
+    url: '',
+    loading: false,
+    error: '',
+  });
+  const loading = analysisLoad.analysisId !== analysisId;
+  const analysis = loading ? null : analysisLoad.record;
+  const loadError = loading ? '' : analysisLoad.error;
+  const artifactStateMatches = artifactState.analysisId === analysisId;
+  const artifactUrl = artifactStateMatches ? artifactState.url : '';
+  const artifactLoading = artifactStateMatches && artifactState.loading;
+  const artifactError = artifactStateMatches ? artifactState.error : '';
+  const sourcePreviewFailed = previewFailedId === analysisId;
 
   useEffect(() => {
-    setLoading(true);
-    const record = analysisService.getAnalysisById(analysisId);
-    setAnalysis(record);
-    setSourcePreviewFailed(false);
-    setLoading(false);
-  }, [analysisId]);
+    let active = true;
+
+    analysisService.getAnalysisById(analysisId)
+      .then((record) => {
+        if (active) setAnalysisLoad({ analysisId, record, error: '' });
+      })
+      .catch((error) => {
+        if (active) {
+          setAnalysisLoad({
+            analysisId,
+            record: null,
+            error: error.message || 'Could not load this analysis.',
+          });
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [analysisId, retryKey]);
+
+  const retryLoad = () => {
+    setAnalysisLoad({ analysisId: null, record: null, error: '' });
+    setArtifactState({ analysisId: null, url: '', loading: false, error: '' });
+    setPreviewFailedId(null);
+    setRetryKey((current) => current + 1);
+  };
 
   if (loading) {
     return (
@@ -58,16 +97,50 @@ export default function ResultsPage() {
   if (!analysis) {
     return (
       <PageLayout>
-        <EmptyState
-          title="Analysis Record Not Found"
-          description={`No inspection result matching ID "${analysisId}" exists in local session history.`}
-          actionText="Inspect New Image"
-          onAction={() => navigate('/analyze')}
-        />
+        {loadError ? (
+          <div role="alert" className="mx-auto max-w-2xl rounded-xl border border-red-500/30 bg-red-950/20 p-6 text-sm text-red-200">
+            <p>{loadError}</p>
+            <button type="button" onClick={retryLoad} className="mt-4 underline">
+              Retry
+            </button>
+            <button type="button" onClick={() => navigate('/analyze')} className="ml-4 mt-4 underline">
+              Analyze another image
+            </button>
+          </div>
+        ) : (
+          <EmptyState
+            title="Analysis Record Not Found"
+            description={`No account history record matching ID "${analysisId}" exists.`}
+            actionText="Inspect New Image"
+            onAction={() => navigate('/analyze')}
+          />
+        )}
       </PageLayout>
     );
   }
 
+  const originalArtifact = analysis.artifacts?.find(
+    (artifact) => artifact.artifact_type === 'uploaded_image'
+  );
+  const handleOpenRetainedArtifact = async () => {
+    if (!originalArtifact || artifactLoading) return;
+    setArtifactState({ analysisId, url: '', loading: true, error: '' });
+    try {
+      const url = await analysisService.getArtifactUrl(analysis.id, originalArtifact.id);
+      setArtifactState({ analysisId, url, loading: false, error: '' });
+    } catch (error) {
+      setArtifactState({
+        analysisId,
+        url: '',
+        loading: false,
+        error: error.message || 'Could not open the retained image.',
+      });
+    }
+  };
+
+  const displayVisualizations = artifactUrl
+    ? { ...analysis.visualizations, originalPreviewUrl: artifactUrl }
+    : analysis.visualizations;
   const isDiagnostic =
     !analysis.inferenceAvailable || analysis.verdictState === 'NOT APPLICABLE';
 
@@ -122,6 +195,17 @@ export default function ResultsPage() {
                     : 'This result was produced by the client-side demonstration service for prototype workflow validation. It is not an actual model prediction.')}
               </p>
             </div>
+          </div>
+        )}
+
+        {analysis.persisted && (
+          <div role="status" className="rounded-lg border border-emerald-500/30 bg-emerald-950/20 px-4 py-3 text-sm text-emerald-200">
+            Saved to your account history.
+          </div>
+        )}
+        {!analysis.persisted && !analysis.isDemo && (
+          <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-950/20 px-4 py-3 text-sm text-amber-200">
+            This result was not saved to account history and will not appear on the History page.
           </div>
         )}
 
@@ -299,7 +383,7 @@ export default function ResultsPage() {
           />
         )}
 
-        <ForensicImageViewer visualizations={analysis.visualizations} />
+        <ForensicImageViewer visualizations={displayVisualizations} />
 
         {analysis.extended && (
           <div className="space-y-6">
@@ -311,7 +395,7 @@ export default function ResultsPage() {
                 contrast={analysis.extended.contrast}
               />
               <FFTSpectrum
-                imageUrl={analysis.extended.visualizations?.fft_magnitude || analysis.visualizations?.fftSpectrumUrl}
+                imageUrl={analysis.extended.visualizations?.fft_magnitude || displayVisualizations?.fftSpectrumUrl}
                 profile={analysis.spectralProfile}
                 energy={analysis.extended.frequency_energy}
               />
@@ -319,7 +403,7 @@ export default function ResultsPage() {
             <ForensicEvidencePanels extended={analysis.extended} />
             <DWTDecomposition
               levels={analysis.dwtLevels}
-              fallbackUrl={analysis.visualizations?.dwtSubbandsUrl}
+              fallbackUrl={displayVisualizations?.dwtSubbandsUrl}
             />
           </div>
         )}
@@ -369,33 +453,56 @@ export default function ResultsPage() {
                 </h4>
               </div>
               <div className="relative rounded-lg overflow-hidden border border-border bg-canvas aspect-square flex items-center justify-center">
-                {analysis.visualizations?.originalPreviewUrl && !sourcePreviewFailed ? (
+                {displayVisualizations?.originalPreviewUrl && !sourcePreviewFailed ? (
                   <img
-                    src={analysis.visualizations.originalPreviewUrl}
+                    src={displayVisualizations.originalPreviewUrl}
                     alt="Original Upload"
                     className="w-full h-full object-cover"
-                    onError={() => setSourcePreviewFailed(true)}
+                    onError={() => setPreviewFailedId(analysisId)}
                   />
                 ) : (
                   <div className="text-xs text-slate-500 font-mono p-4 text-center">
-                    Original image is not retained after this session for privacy.
+                    {originalArtifact
+                      ? 'The retained source image is available through a short-lived authorized link.'
+                      : 'Original image is not retained after this session for privacy.'}
                   </div>
                 )}
               </div>
+              {originalArtifact && !artifactUrl && (
+                <button
+                  type="button"
+                  onClick={handleOpenRetainedArtifact}
+                  disabled={artifactLoading}
+                  className="rounded-md border border-border px-3 py-1.5 text-xs text-accent-cyan hover:bg-card-subtle disabled:opacity-50"
+                >
+                  {artifactLoading ? 'Opening image…' : 'Open retained image'}
+                </button>
+              )}
+              {artifactUrl && (
+                <a
+                  href={artifactUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-block text-xs text-accent-cyan underline"
+                >
+                  Open image in new tab
+                </a>
+              )}
+              {artifactError && <p role="alert" className="text-xs text-red-300">{artifactError}</p>}
               <p className="text-[11px] text-slate-400 leading-relaxed">
-                Source photograph used for this active inspection. It is not retained in browser history.
+                Source photograph is retrieved only through an owner-checked, short-lived URL.
               </p>
             </div>
 
             {/* 2. FFT Spectrum Viewer */}
             <FrequencySpectrumViewer
-              fftUrl={analysis.visualizations?.fftSpectrumUrl}
+              fftUrl={displayVisualizations?.fftSpectrumUrl}
               isManipulated={Boolean(analysis.isManipulated)}
             />
 
             {/* 3. Wavelet Subbands Viewer */}
             <WaveletViewer
-              dwtUrl={analysis.visualizations?.dwtSubbandsUrl}
+              dwtUrl={displayVisualizations?.dwtSubbandsUrl}
             />
           </div>
         </div>

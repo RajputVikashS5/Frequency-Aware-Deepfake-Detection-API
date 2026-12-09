@@ -14,7 +14,7 @@ Modern generative models (e.g. StyleGAN, diffusion models, latent face swaps) of
 ### Scope of Current Phase
 This development phase concentrates exclusively on the frontend application:
 - A responsive, accessible, dark-themed forensic dashboard.
-- Dual-mode architecture supporting client-side demonstration data (`VITE_DEMO_MODE=true`) and live FastAPI diagnostic endpoints (`VITE_DEMO_MODE=false`).
+- Dual-mode architecture supporting client-side demonstration data (`VITE_DEMO_MODE=true`) and authenticated FastAPI analysis/history endpoints (`VITE_DEMO_MODE=false`).
 - Comprehensive multi-modal forensic inspection canvas (FFT spectrum, Haar DWT subbands, ELA heatmap, and radial spectral energy curves).
 - Clear diagnostic status handling: when communicating with the real backend, the UI presents raw diagnostic extractions with a **Diagnostic Only** badge and suppresses deepfake classification verdicts.
 
@@ -55,7 +55,7 @@ frontend/
 │   │   │   ├── PredictionBadge.jsx# Visual status badge (Likely Real / Manipulated)
 │   │   │   └── ScoreCard.jsx      # Metric card for RGB, FFT, and DWT scores
 │   │   ├── history/               # Inspection log components
-│   │   │   ├── HistoryFilters.jsx # Search input, verdict filter, clear button
+│   │   │   ├── HistoryFilters.jsx # Search input and verdict filter
 │   │   │   └── HistoryTable.jsx   # Tabular display of prior inspections
 │   │   ├── layout/                # Global shell and structure
 │   │   │   ├── DemoBanner.jsx     # Global prototype/diagnostic notice banner
@@ -79,16 +79,16 @@ frontend/
 │   │   ├── HomePage.jsx           # Landing page with hero and methodology summary
 │   │   ├── AnalyzePage.jsx        # Image selection, validation, and pipeline intake
 │   │   ├── ResultsPage.jsx        # Multi-modal forensic canvas and diagnostic badge
-│   │   ├── HistoryPage.jsx        # Local browser session audit history
+│   │   ├── HistoryPage.jsx        # Authenticated server history and delete
 │   │   ├── Methodology.jsx        # Scientific theory and architecture diagram
-│   │   ├── LoginPage.jsx          # Prototype login with client validation
-│   │   └── RegisterPage.jsx       # Prototype registration with strength hints
+│   │   ├── LoginPage.jsx          # Demo login or live verified bearer-token sign-in
+│   │   └── RegisterPage.jsx       # Demo registration; live accounts use the identity provider
 │   ├── services/
 │   │   ├── analysisService.js     # Unified analysis facade (demo vs API)
-│   │   ├── api.js                 # Axios instance with base URL and timeout
-│   │   ├── authService.js         # Simulated session auth with sessionStorage tokens
+│   │   ├── api.js                 # Axios client with bearer auth
+│   │   ├── authService.js         # Demo auth and verified live-token session handling
 │   │   ├── demoService.js         # Client-side 2D canvas FFT and Haar DWT generator
-│   │   ├── historyService.js      # LocalStorage persistence and active session cache
+│   │   ├── historyService.js      # Authenticated server history and read-only legacy lookup
 │   │   └── reportService.js       # Text summary download and print CSS launcher
 │   ├── test/
 │   │   ├── setup.js               # Vitest environment setup and polyfills
@@ -199,15 +199,18 @@ Success / Authentic      : #10b981 / #34d399 (Natural optical profile)
                     │                                                                           │
                     └─────────────────────────────────────┬─────────────────────────────────────┘
                                                           ▼
-                                            [ historyService.saveAnalysis() ]
-                                            • Caches in active session Map
-                                            • Persists sanitized record in localStorage
+                                            [ analysisService ]
+                                            • Keeps current result in memory
+                                            • Uses server ID only when persisted=true
+                                            • Never writes history to localStorage
                                                           │
                                                           ▼
                                             [ Navigate: /results/:id ]
                                                           │
                                                           ▼
                                                   [ ResultsPage.jsx ]
+                                      • Loads persisted detail from authenticated API
+                                      • Fetches retained source via short-lived URL
                                       • If isDiagnostic: True
                                           - Displays "Diagnostic Only" badge
                                           - Hides classifier verdict cards
@@ -230,7 +233,12 @@ Temporary browser preview URLs (`blob:http://...`) are created with `URL.createO
 - Explicitly flags all results with `DEMO DATA — NOT AN ACTUAL MODEL PREDICTION`.
 
 ### Real Diagnostic API Mode (`VITE_DEMO_MODE=false`)
+- Supports Google sign-in on the login and registration pages. The backend verifies the Google ID token against the configured OAuth client ID, then issues a short-lived API JWT; the frontend stores only that API token in `sessionStorage`.
 - Submits `multipart/form-data` with key `file` to `POST /api/v1/analyze`.
+- Uses `GET /api/v1/analyses` and `GET /api/v1/analyses/{id}` for account history. Delete uses `DELETE /api/v1/analyses/{id}`.
+- Retrieves a retained source image only through the owner-checked, short-lived artifact URL endpoint.
+- An analysis is shown as saved only when the response contains `persisted: true` and a server record ID. If persistence fails, the result remains in current-session memory and is not listed as history.
+- Older browser-local history is read only to show a migration notice; it is not imported or deleted.
 - Expects backend response schema:
   ```json
   {
@@ -276,8 +284,9 @@ VITE_DEMO_MODE=true
 
 # Base URL for the FastAPI service
 VITE_API_BASE_URL=http://localhost:8000
+VITE_GOOGLE_CLIENT_ID=YOUR_GOOGLE_OAUTH_WEB_CLIENT_ID
 
-# Enables or disables prototype authentication links in Navbar and routes
+# Enables or disables authentication links in Navbar and routes
 VITE_ENABLE_AUTH=true
 
 # Brand display name
@@ -300,18 +309,22 @@ The frontend maintains automated unit and integration tests powered by **Vitest*
 2. **`src/services/analysisService.test.js`**
    - Mocks `apiClient.post` and verifies mapping into the UI diagnostic schema.
    - Verifies demo mode fallback execution.
-3. **`src/pages/LoginPage.test.jsx`**
+3. **`src/services/authService.test.js`**
+   - Verifies that live tokens are sent to the protected API and stored only after successful backend validation.
+4. **`src/pages/LoginPage.test.jsx`**
    - Renders login form, validates required fields and email regex.
    - Tests password visibility toggle button.
    - Tests loading state and error alert banners.
-4. **`src/pages/RegisterPage.test.jsx`**
+5. **`src/pages/RegisterPage.test.jsx`**
    - Tests email, password, and confirm password validations.
    - Asserts password mismatch error.
    - Verifies password strength checklist.
-5. **`src/pages/ResultsPage.test.jsx`**
+6. **`src/pages/ResultsPage.test.jsx`**
    - Renders with a mock diagnostic result: verifies **Diagnostic Only** badge is visible and classification verdict card is omitted.
    - Renders with a demo result: verifies classification badge and score cards appear.
    - Tests missing record empty state.
+7. **`src/pages/HistoryFlow.test.jsx`**
+   - Exercises upload, server persistence confirmation, history listing, presigned artifact retrieval, deletion, and verifies that legacy local history remains unchanged.
 
 ### Running Tests
 ```bash
@@ -340,4 +353,4 @@ npm run test:watch
 
 1. **Model Inference**: The backend may expose raw probabilities from a verified checkpoint. Diagnostic responses do not include model scores, and checkpoint task metadata is shown when inference is enabled.
 2. **Client-Side Canvas Resolution**: In demo mode, canvas generation runs at 256x256 pixels for performance reasons. The backend generates high-resolution 512x512 decompositions.
-3. **Local History Scope**: Inspection logs reside in browser `localStorage`. When the user clears site data or switches browsers, past records are reset. A persistent database will be added during multi-user backend deployment.
+3. **History and Authentication**: Live history requires backend persistence and a JWT from the configured identity provider. Existing browser-local records are read-only and are not imported. Live account creation is handled by the identity provider.

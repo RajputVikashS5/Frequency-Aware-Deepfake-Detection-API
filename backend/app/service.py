@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from typing import Any, Optional
 
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy.orm import Session
 
 from .database_schemas import (
@@ -16,7 +16,8 @@ from .database_schemas import (
 )
 from .redis_cache import redis_cache
 from .repository import PredictionRepository
-from .storage_manager import storage_manager
+from .settings import settings
+from .storage import artifact_key, build_store, image_key
 
 logger = logging.getLogger(__name__)
 
@@ -25,13 +26,14 @@ class PredictionService:
     """High-level service for prediction lifecycle management."""
 
     @staticmethod
-    def save_prediction(
+    async def save_prediction(
         db: Session,
         analysis_response: dict[str, Any],
         image_bytes: bytes,
         client_ip: Optional[str] = None,
         user_agent: Optional[str] = None,
         request_id: Optional[str] = None,
+        content_type: str = "application/octet-stream",
     ) -> dict[str, Any]:
         """
         Save complete prediction with image, visualizations, and analytics.
@@ -56,26 +58,36 @@ class PredictionService:
             if not sha256_hash:
                 raise ValueError("Missing SHA256 hash in metadata")
 
-            # Upload image to storage
-            image_upload = storage_manager.upload_image(
-                image_bytes, filename, sha256_hash, "image/jpeg"
-            )
-            if not image_upload.success:
-                logger.warning(f"Image upload failed: {image_upload.error}. Continuing without storage.")
+            store = build_store(settings)
+            image_object_key = image_key("legacy", sha256_hash, filename)
+            try:
+                image_s3_key = await store.put(
+                    image_object_key, image_bytes, content_type
+                )
+            except (OSError, BotoCoreError, ClientError) as exc:
+                logger.warning(
+                    "Image object upload failed (%s); continuing without storage",
+                    type(exc).__name__,
+                )
                 image_s3_key = None
-            else:
-                image_s3_key = image_upload.s3_key
 
             # Upload visualizations
             visualizations = analysis_response.get("visualizations", {})
-            viz_upload = storage_manager.upload_visualizations(
-                visualizations, sha256_hash, filename
+            visualization_key = artifact_key(
+                sha256_hash, "visualizations", "json"
             )
-            if not viz_upload.success:
-                logger.warning(f"Visualization upload failed: {viz_upload.error}")
+            try:
+                viz_s3_key = await store.put(
+                    visualization_key,
+                    json.dumps(visualizations).encode("utf-8"),
+                    "application/json",
+                )
+            except (OSError, BotoCoreError, ClientError) as exc:
+                logger.warning(
+                    "Visualization object upload failed (%s)",
+                    type(exc).__name__,
+                )
                 viz_s3_key = None
-            else:
-                viz_s3_key = viz_upload.s3_key
 
             # Prepare prediction record
             prediction_data = PredictionRecordCreate(

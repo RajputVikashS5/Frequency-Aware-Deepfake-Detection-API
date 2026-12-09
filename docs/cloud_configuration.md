@@ -13,16 +13,16 @@ order of setup.
 | `APP_ENV` | `dev` (or unset) | `dev` (run in a temp cwd) | `staging` or `prod` |
 | `DATABASE_URL` | `.env` file or default dev URL | process env | secret manager → process env |
 | `MIGRATION_DATABASE_URL` | `.env` or empty (reuse `DATABASE_URL`) | process env | secret manager (owner-role URL) |
-| `DATABASE_SSL_MODE` | `.env` (default `disable`) | process env | secret manager / platform config |
+| `DATABASE_SSL_MODE` | `.env` (default `disable`) | process env | `verify-full` from secret manager / platform config |
 | `DATABASE_SSL_CA_FILE` | `.env` (path to CA cert) | process env | mounted CA bundle path |
 | `DATABASE_POOLED_ENDPOINT` | `.env` (`false`) | process env | platform config (`true` for poolers) |
-| `S3_ENDPOINT_URL` | `.env` (`localhost:9100` for MinIO) | process env | empty = AWS |
-| `S3_ACCESS_KEY_ID` | `.env` (MinIO root user) | process env | empty = IAM role chain |
-| `S3_SECRET_ACCESS_KEY` | `.env` (MinIO root password) | process env | empty = IAM role chain |
+| `S3_ENDPOINT_URL` | `.env` (`localhost:9100` for MinIO) | process env | Cloudflare R2 HTTPS endpoint |
+| `S3_ACCESS_KEY_ID` | `.env` (MinIO root user) | process env | R2 bucket-scoped access key |
+| `S3_SECRET_ACCESS_KEY` | `.env` (MinIO root password) | process env | R2 bucket-scoped secret key |
 | `S3_BUCKET_NAME` | `.env` (placeholder) | process env | secret manager / platform config |
 | `S3_REGION` | `.env` | process env | secret manager / platform config |
 | `S3_SSE_KMS_KEY_ID` | `.env` (empty) | process env | secret manager |
-| `REDIS_URL` | `.env` (empty until Task 18) | process env | secret manager (`rediss://`) |
+| `REDIS_URL` | `.env` (empty for local-only dev) | process env | secret manager (`rediss://`) |
 | `FILE_STORAGE_TYPE` | `.env` (`local`) | process env | `s3` or `hybrid` (`local` rejected) |
 
 **Rule:** In staging and production the `.env` file is NOT loaded. All
@@ -37,15 +37,16 @@ manager. `.env` is a dev-only convenience.
 | Mode | Certificate verification | Hostname checking | When allowed | What it protects against | What it does NOT protect against |
 |------|--------------------------|-------------------|--------------|--------------------------|----------------------------------|
 | `verify-full` | ON | ON | dev, staging, prod (effective default outside dev) | Eavesdropping AND man-in-the-middle (MITM) impersonation of the database | None significant; strongest option |
-| `require` | OFF | OFF | **staging only** (rejected in prod) | Eavesdropping (traffic is encrypted) | MITM impersonation: an attacker with a self-signed cert can still impersonate the server |
+| `require` | OFF | OFF | **rejected in every environment** | Eavesdropping (traffic is encrypted) | MITM impersonation: an attacker with a self-signed cert can still impersonate the server |
 | `disable` | OFF | OFF | **dev only** (rejected outside dev) | Nothing | Both eavesdropping and MITM; local dev only |
 
-Effective mode when `DATABASE_SSL_MODE` is unset: `disable` in dev,
-`verify-full` otherwise.
+Effective mode when `DATABASE_SSL_MODE` is unset: `disable` for a local dev
+database, `verify-full` otherwise. Remote databases require verification even
+when `APP_ENV=dev`.
 
-`DATABASE_SSL_CA_FILE` is the path to a CA certificate in PEM format used by
-`verify-full` to build the trust store. If given, it must exist; the
-validator rejects a missing file.
+`DATABASE_SSL_CA_FILE` is an optional path to a CA certificate in PEM format
+used by `verify-full` to build the trust store. If given, it must exist; the
+validator rejects a missing file. The default trust store is used otherwise.
 
 The database URL **must not** contain `ssl` or `sslmode` query parameters.
 TLS is configured exclusively through `DATABASE_SSL_MODE` and
@@ -129,22 +130,26 @@ Secrets). At container start the manager:
 
 The application process calls `get_settings()` which builds the
 `Settings` object and the `Settings._validate_credentials` validator
-rejects default credentials, `disable` TLS, `local` storage, and
-half-set S3 keys in staging/prod before the first connection is opened.
+rejects default credentials, `disable` TLS, `local` storage, incomplete R2
+configuration, and half-set S3 keys in staging/prod before the first
+connection is opened.
 
 ## dev / test / prod separation rule
 
 - **dev**: `.env` file loaded (APP_ENV=dev or unset). Defaults and
-  placeholder credentials allowed. Local services via
+  placeholder credentials allowed. TLS disable is allowed only for a local
+  database. Local services via
   `docker-compose.dev.yml` (PostgreSQL on host port 5433, MinIO on
   9100/9101). `DATABASE_SSL_MODE` defaults to `disable`.
 - **test**: run inside a temp working directory; `.env` is NOT loaded
   because APP_ENV=dev but the temp cwd has no `.env`. All values come
   from `monkeypatch.setenv` / `os.environ` in the test.
 - **staging / prod**: `.env` is NOT loaded. `APP_ENV=staging` or
-  `prod`. Managed PostgreSQL + S3-compatible storage. `DATABASE_SSL_MODE`
-  must be `verify-full` (prod) or `require` (staging only). `local`
-  storage rejected. Half-set S3 keys rejected.
+  `prod`. Use managed PostgreSQL, TLS Redis, and HTTPS object storage.
+  `DATABASE_SSL_MODE` must be `verify-full`; `require` is rejected because
+  it disables certificate and hostname verification. `local` storage is
+  rejected. See [`.env.cloud.example`](../.env.cloud.example) for the cloud
+  deployment template.
 
 ## Order of setup
 

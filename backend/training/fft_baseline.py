@@ -39,9 +39,12 @@ from backend.training.rgb_baseline import (
 )
 from backend.training.checkpoint_io import load_checkpoint, save_checkpoint
 from backend.training.training_runtime import (
+    accumulated_optimizer_step,
     autocast_context,
     build_training_controls,
+    effective_batch_size,
     optimizer_step,
+    resolve_training_device,
 )
 
 

@@ -8,8 +8,9 @@ export const appConfig = {
   // Demo Mode flag: Defaults to true unless explicitly disabled in .env
   isDemoMode: import.meta.env.VITE_DEMO_MODE !== 'false',
 
-  // API Base URL for future FastAPI backend integration
+  // Base URL for the FastAPI backend
   apiBaseUrl: import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000',
+  googleClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID || '',
 
   // Feature toggles (support both naming conventions)
   enableAuth: import.meta.env.VITE_ENABLE_AUTH !== 'false',
@@ -33,7 +34,7 @@ export const appConfig = {
     },
   },
 
-  // Local storage keys
+  // The history key is retained only for the read-only local-history notice.
   storageKeys: {
     history: 'imageforensics_local_history',
     sessionUser: 'imageforensics_demo_user',
@@ -43,7 +44,7 @@ export const appConfig = {
   // Privacy and research disclaimers
   disclaimers: {
     demoNotice: 'DEMO DATA — NOT AN ACTUAL MODEL PREDICTION',
-    privacyNotice: 'Uploaded images are analyzed in-memory or locally. Raw images are not permanently stored.',
+    privacyNotice: 'Live uploads may be retained when server retention is enabled; retained artifacts are owner-checked and use short-lived links.',
     researchNotice: 'Frequency-domain analysis provides probabilistic forensic indicators. It does not constitute legal proof of authenticity.',
     diagnosticNotice: 'DIAGNOSTIC OUTPUT — NOT A VALIDATED MODEL PREDICTION',
   },

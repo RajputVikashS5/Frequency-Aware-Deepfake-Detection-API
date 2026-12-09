@@ -8,9 +8,9 @@ import logging
 from typing import Any, Optional
 
 import redis
-from redis.connection import ConnectionPool
 
 from .config import settings
+from .redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
@@ -22,27 +22,14 @@ class RedisCache:
         self.redis_url = getattr(settings, "redis_url", "redis://localhost:6379/0")
         self.cache_ttl = getattr(settings, "redis_cache_ttl", 3600)  # 1 hour default
         self.max_connections = getattr(settings, "redis_max_connections", 50)
-        self._pool: ConnectionPool | None = None
-        self._client: redis.Redis | None = None
+        self._client: redis.Redis | None = redis_client
+        self._pool = None
         self._enabled = True
 
     def _get_client(self) -> redis.Redis:
-        """Get or create Redis client with connection pooling."""
+        """Return the process-wide Redis client or raise when unconfigured."""
         if self._client is None:
-            try:
-                self._pool = ConnectionPool.from_url(
-                    self.redis_url,
-                    max_connections=self.max_connections,
-                    decode_responses=False,
-                )
-                self._client = redis.Redis(connection_pool=self._pool)
-                # Test connection
-                self._client.ping()
-                logger.info(f"Redis client initialized: {self.redis_url}")
-            except (redis.ConnectionError, redis.RedisError) as exc:
-                logger.warning(f"Redis connection failed: {exc}. Running without cache.")
-                self._enabled = False
-                raise
+            raise redis.ConnectionError("Redis is not configured")
         return self._client
 
     @property
@@ -143,7 +130,7 @@ class RedisCache:
 
     def increment_metric(self, metric_name: str, amount: int = 1) -> Optional[int]:
         """
-        Increment a metric counter.
+        Increment a metric counter atomically using a Lua script.
 
         Args:
             metric_name: Name of the metric
@@ -158,7 +145,19 @@ class RedisCache:
         try:
             client = self._get_client()
             key = self._make_key("metric", metric_name)
-            new_value = client.incrby(key, amount)
+            lua_script = """
+            local key = KEYS[1]
+            local amount = tonumber(ARGV[1])
+            local ttl = tonumber(ARGV[2])
+            local new_value = redis.call('INCRBY', key, amount)
+            if new_value == amount then
+                -- First increment: counter was absent, so arm a TTL on it to
+                -- honour the module invariant that every key carries a TTL.
+                redis.call('EXPIRE', key, ttl)
+            end
+            return new_value
+            """
+            new_value = client.eval(lua_script, 1, key, amount, self.cache_ttl)
             return int(new_value)
         except redis.RedisError as exc:
             logger.error(f"Redis increment error: {exc}")

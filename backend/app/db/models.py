@@ -15,7 +15,10 @@ constraint admits only the two supported detection tasks.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+
+def _utcnow():
+    return datetime.now(timezone.utc)
 
 from sqlalchemy import (
     Boolean,
@@ -51,12 +54,12 @@ class ModelVersion(Base):
     __tablename__ = "model_versions"
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_new_id)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at = Column(
         DateTime,
         nullable=True,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=_utcnow,
+        onupdate=_utcnow,
     )
 
     # Checkpoint identification
@@ -107,12 +110,12 @@ class Analysis(Base):
     __tablename__ = "analyses"
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_new_id)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at = Column(
         DateTime,
         nullable=True,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
+        default=_utcnow,
+        onupdate=_utcnow,
     )
 
     # Ownership (optional, for the ownership-checked history endpoints)
@@ -195,7 +198,7 @@ class Artifact(Base):
     __tablename__ = "artifacts"
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_new_id)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     analysis_id = Column(
         UUID(as_uuid=False),
@@ -238,7 +241,7 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     id = Column(UUID(as_uuid=False), primary_key=True, default=_new_id)
-    timestamp = Column(DateTime, nullable=False, default=datetime.utcnow)
+    timestamp = Column(DateTime(timezone=True), nullable=False, default=_utcnow)
 
     event_type = Column(String(100), nullable=False)
     event_action = Column(String(50), nullable=False)

@@ -26,7 +26,7 @@ import binascii
 import json
 import logging
 import hashlib
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -414,8 +414,12 @@ async def delete_expired(
     session: AsyncSession,
     retention_days: int,
     settings: Any,
+    owner_id: Optional[str] = None,
 ) -> int:
     """Delete expired objects before their Analysis and Artifact rows.
+
+    When ``owner_id`` is supplied, limit the run to that owner. Omitting it
+    preserves the full retention-job behavior.
 
     Returns the number of rows deleted.  This function is idempotent:
     a second run finds nothing to delete and returns 0. If an object delete
@@ -425,12 +429,16 @@ async def delete_expired(
     from sqlalchemy.orm import selectinload
     from .db.models import Analysis
 
-    cutoff = datetime.utcnow() - timedelta(days=retention_days)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
     stmt = (
         sa_select(Analysis)
         .options(selectinload(Analysis.artifacts))
         .where(Analysis.created_at < cutoff)
     )
+    if owner_id is not None:
+        if not owner_id.strip():
+            raise ValueError("owner_id must not be empty")
+        stmt = stmt.where(Analysis.owner_id == owner_id)
     result = await session.execute(stmt)
     records = list(result.scalars().all())
     if not records:

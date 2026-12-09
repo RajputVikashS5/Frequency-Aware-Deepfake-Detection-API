@@ -82,13 +82,13 @@ This keeps model-version mutations out of the runtime app role. The operational 
 
 ### Analysis-row persistence is synchronous; retained uploads remain best-effort
 
-[`backend/app/main.py`](backend/app/main.py) now awaits the Analysis-row commit before returning. The response exposes `persisted=true` and an ID only after commit; a database failure is logged and returns `persisted=false` with `id=null`. Optional image retention is scheduled only after the row commits, and upload failures do not misreport the database outcome.
+[`backend/app/main.py`](backend/app/main.py) now awaits the Analysis-row commit before returning. The response exposes `persisted=true` and an ID only after commit; a database failure is logged and returns `persisted=false` with `id=null`. Optional image retention is attempted after the row commits, and upload failures do not misreport the database outcome.
 
 An outbox is **deferred, not implemented**. It would provide durable retries across process restarts and make eventual upload status observable. In exchange, it requires an outbox schema, a worker with retry/lease handling, idempotent object writes, and operational monitoring. For currently optional uploads, the extra machinery is not justified; revisit it if durable upload delivery becomes a product or compliance requirement.
 
 ### Retained uploads are tracked as artifacts — implemented
 
-The analyze path stores the validated MIME type and image dimensions on the `Analysis` row. When upload retention is enabled, it creates an `uploaded_image` `Artifact` in the same database transaction, including the storage backend, deterministic object key, MIME type, dimensions, and byte length. The subsequent object upload uses the validated MIME type. Artifact retrieval is available through an authenticated, owner-scoped endpoint that returns a presigned URL with a maximum 15-minute lifetime; local storage reports that signing is unsupported.
+The analyze path stores the validated MIME type and image dimensions on the `Analysis` row. Owner identity comes from a verified bearer principal when supplied; anonymous uploads do not trust `X-Owner-Id`. When upload retention is enabled, it creates an `uploaded_image` `Artifact` in the same database transaction, including the storage backend, deterministic object key, MIME type, dimensions, and byte length. The subsequent object upload uses the validated MIME type and completes its attempt before the response, avoiding a late-upload/deletion race. Upload failures are logged but do not roll back the committed analysis; automatic upload retries remain deferred with the outbox. Artifact retrieval is available through an authenticated, owner-scoped endpoint that returns a presigned URL with a maximum 15-minute lifetime; local storage reports that signing is unsupported.
 
 ### Retention and deletion preserve object references for retries — implemented
 

@@ -187,7 +187,9 @@ export default function AnalyzePage() {
           <div className="space-y-1">
             <span className="font-semibold text-slate-300 block">Privacy Notice</span>
             <p className="leading-relaxed">
-              {appConfig.disclaimers.privacyNotice} Image files are processed strictly in-memory. In Demo Mode, calculations and frequency visualizations execute locally within your browser sandbox.
+              {appConfig.isDemoMode
+                ? 'Demo uploads are processed in your browser and are not added to server history.'
+                : 'Live uploads are sent to the backend. Original images are retained only when server retention is enabled; retained artifacts are owner-checked and served through short-lived links.'}
             </p>
           </div>
         </div>

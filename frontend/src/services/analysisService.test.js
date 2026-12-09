@@ -2,10 +2,19 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { analysisService } from './analysisService';
 import { apiClient } from './api';
 import { appConfig } from '../config/appConfig';
+import { authService } from './authService';
 
 describe('analysisService', () => {
+  const initialDemoMode = appConfig.isDemoMode;
+
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.setItem(appConfig.storageKeys.authToken, 'test-bearer-token');
+  });
+
+  afterEach(() => {
+    appConfig.isDemoMode = initialDemoMode;
+    authService.logout();
   });
 
   it('correctly maps backend diagnostic API responses when demo mode is disabled', async () => {
@@ -14,6 +23,8 @@ describe('analysisService', () => {
     appConfig.isDemoMode = false;
 
     const mockDiagnosticApiResponse = {
+      id: 'persisted-analysis-123',
+      persisted: true,
       status: 'diagnostic_complete',
       message: 'Multi-modal diagnostic extraction completed successfully.',
       model_version: 'ResNet18-FFT-DWT-v1.0-diag',
@@ -50,7 +61,10 @@ describe('analysisService', () => {
 
     const result = await analysisService.analyzeImage(file, previewUrl);
 
-    expect(postSpy).toHaveBeenCalledWith('/api/v1/analyze', expect.any(FormData), expect.any(Object));
+    // Axios must set the multipart boundary itself, so the upload call passes
+    // only (url, formData) — no explicit Content-Type override (which would
+    // omit the boundary and break the upload).
+    expect(postSpy).toHaveBeenCalledWith('/api/v1/analyze', expect.any(FormData));
 
     // Verify diagnostic shape conforms to UI expectations
     expect(result.isDiagnostic).toBe(true);
@@ -64,6 +78,8 @@ describe('analysisService', () => {
     expect(result.visualizations.dwtSubbandsUrl).toBe('data:image/jpeg;base64,mockDWTSubbands');
     expect(result.visualizations.originalPreviewUrl).toBe(previewUrl);
     expect(result.metadata.filename).toBe('suspect_face.jpg');
+    expect(result.id).toBe('persisted-analysis-123');
+    expect(result.persisted).toBe(true);
 
     // Restore appConfig
     appConfig.isDemoMode = prevDemoMode;
@@ -85,4 +101,28 @@ describe('analysisService', () => {
 
     appConfig.isDemoMode = prevDemoMode;
   });
+
+  it('does not expose a server ID when the backend reports an unpersisted result', async () => {
+    const previousDemoMode = appConfig.isDemoMode;
+    appConfig.isDemoMode = false;
+    vi.spyOn(apiClient, 'post').mockResolvedValue({
+      data: {
+        persisted: false,
+        id: null,
+        inference_available: false,
+        metadata: { filename: 'temporary.jpg', filesize_kb: 1 },
+        visualizations: {},
+      },
+    });
+
+    const result = await analysisService.analyzeImage(
+      new File(['mock content'], 'temporary.jpg', { type: 'image/jpeg' }),
+      'blob:temporary'
+    );
+
+    expect(result.persisted).toBe(false);
+    expect(result.id).toMatch(/^active-/);
+    appConfig.isDemoMode = previousDemoMode;
+  });
+
 });

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, cast
 
 from .config import Settings, settings
+from .settings import _plain_secret
 
 logger = logging.getLogger(__name__)
 
@@ -85,9 +86,11 @@ class R2ArtifactStore:
     def _get_client(self) -> Any:
         if not self.config.r2_enabled:
             raise R2ConfigurationError("R2 is disabled")
+        access_key = _plain_secret(self.config.r2_access_key_id)
+        secret_key = _plain_secret(self.config.r2_secret_access_key)
         required = (
-            self.config.r2_access_key_id,
-            self.config.r2_secret_access_key,
+            access_key,
+            secret_key,
             self.config.r2_bucket,
             self.config.r2_endpoint_url,
         )
@@ -100,8 +103,8 @@ class R2ArtifactStore:
             client = cast(Any, boto3.client(
                 "s3",
                 endpoint_url=self.config.r2_endpoint_url,
-                aws_access_key_id=self.config.r2_access_key_id,
-                aws_secret_access_key=self.config.r2_secret_access_key,
+                aws_access_key_id=access_key,
+                aws_secret_access_key=secret_key,
                 region_name="auto",
                 config=BotoConfig(
                     retries={"mode": "standard", "max_attempts": 5},

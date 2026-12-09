@@ -3,13 +3,16 @@
 This module has no dependency on Alembic, SQLAlchemy, or the settings object
 so that its behaviour can be unit-tested without a database. It is called
 from ``backend/migrations/env.py`` to decide which URL the online migration
-run uses and to escape ``%`` for the configparser-based alembic.ini.
+run uses.
 
 Rules
 -----
 - Prefer ``migration_database_url`` over ``database_url`` when the former is
   set (the migration run uses the owner role, not the application role).
-- Escape every literal ``%`` as ``%%`` (alembic.ini is a configparser file).
+- Percent signs in URL-encoded credentials are preserved as-is: env.py passes
+  the resolved URL directly to the async engine (``context.configure(url=...)``
+  or a plain ``configuration`` dict), never through configparser string
+  interpolation, so escaping ``%`` to ``%%`` would corrupt it.
 - Refuse to run when ``app_env`` is not ``dev`` and ``migration_database_url``
   is unset: the running application role must not be used for migrations.
 - Adapt the scheme to ``postgresql+asyncpg://`` for the async dialect.
@@ -52,7 +55,8 @@ def resolve_migrate_url(
     if url.startswith("postgresql://"):
         url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-    # alembic.ini is a configparser file; a literal '%' must be written '%%'.
-    url = url.replace("%", "%%")
+    # NOTE: Percent signs in URL-encoded passwords are preserved as-is.
+    # The URL is set directly in the configuration dict (not through
+    # configparser), so no escaping is needed.
 
     return url

@@ -23,7 +23,11 @@ from .s3_store import S3Store
 
 
 def build_store(settings) -> ObjectStore:
-    """Construct the ObjectStore selected by ``settings.storage_backend``."""
+    """Construct the configured ObjectStore.
+
+    ``hybrid`` is a compatibility alias for S3-authoritative storage, not a
+    fallback mode: S3 failures propagate and local storage is never substituted.
+    """
     backend = getattr(settings, "storage_backend", None)
     file_type = getattr(settings, "file_storage_type", backend)
     backend = (file_type or "").strip().lower()

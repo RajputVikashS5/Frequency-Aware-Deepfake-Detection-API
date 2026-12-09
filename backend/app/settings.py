@@ -1,19 +1,17 @@
-"""Storage-layer settings.
+"""Canonical application settings.
 
-This is a new, standalone Settings object built on pydantic-settings. It is
-intentionally kept next to (and does not import from) the legacy
-``backend/app/config.py`` so the two can coexist until callers are migrated.
+This module is the single source of configuration. ``backend.app.config`` is
+only a compatibility shim for legacy imports and does not load environment
+files independently.
 
 Security rule (guide section 1.4): when ``APP_ENV`` is anything other than
 ``dev``, default/placeholder credentials are refused at construction time, so
 a misconfigured staging/production process fails fast instead of silently
 talking to a shared default database.
 
-The object is populated from process environment variables. A ``.env`` file
-in the repository root is loaded only when ``APP_ENV`` is ``dev`` or unset
-(via ``env_file`` / ``env_file_encoding``). In staging/production no file
-is loaded, so credentials arrive only from the process environment
-(secret-manager injection at container start).
+Settings models read process environment variables only. The settings
+builders load the repository ``.env`` only for dev/unset ``APP_ENV``; in
+staging/production credentials come only from process environment injection.
 
 Fields marked ``SecretStr`` are never included in ``str()``, ``repr()``, or
 ``safe_summary()`` output; read them via ``.get_secret_value()`` when a real
@@ -25,8 +23,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
-from pydantic import SecretStr, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .db_validators import (
@@ -34,7 +33,6 @@ from .db_validators import (
     _DEFAULT_MINIO_CREDENTIALS,
     _PLACEHOLDER_MARKERS,
     _is_placeholder,
-    _env_file_for_app_env,
     validate_database_url_scheme,
     _validate_default_db_credentials,
     _validate_ssl_mode,
@@ -46,6 +44,15 @@ from .db_validators import (
     _validate_r2_placeholder_outside_dev,
     load_env_if_dev,
 )
+
+_DEFAULT_DATABASE_URL = (
+    f"postgresql://{_DEFAULT_DB_CREDENTIALS}@localhost:5432/deepfake_detector"
+)
+
+
+def _plain_secret(value: SecretStr | str) -> str:
+    return value.get_secret_value() if isinstance(value, SecretStr) else value
+
 
 class DatabaseSettings(BaseSettings):
     """Database-only settings used by Alembic env.py — only app_env,
@@ -59,8 +66,7 @@ class DatabaseSettings(BaseSettings):
     model_config = SettingsConfigDict(
         extra="ignore",
         str_strip_whitespace=True,
-        env_file=_env_file_for_app_env(),
-        env_file_encoding="utf-8",
+        env_file=None,
     )
 
     # --- Environment -------------------------------------------------------
@@ -69,7 +75,7 @@ class DatabaseSettings(BaseSettings):
     # --- PostgreSQL --------------------------------------------------------
     # database_url and migration_database_url are SecretStr so they never
     # appear in str()/repr()/safe_summary().
-    database_url: SecretStr = SecretStr(f"postgresql://{_DEFAULT_DB_CREDENTIALS}@localhost:5432/deepfake_detector")
+    database_url: SecretStr = SecretStr(_DEFAULT_DATABASE_URL)
     migration_database_url: SecretStr = SecretStr("")
 
     # SSL / TLS configuration
@@ -78,6 +84,11 @@ class DatabaseSettings(BaseSettings):
 
     # Pooler mode
     database_pooled_endpoint: bool = False
+
+    @field_validator("database_url")
+    @classmethod
+    def _validate_database_url_scheme(cls, value: SecretStr) -> SecretStr:
+        return validate_database_url_scheme(value)
 
     # --- Model-level validator -------------------------------------------
 
@@ -91,7 +102,7 @@ class DatabaseSettings(BaseSettings):
         problems += _validate_default_db_credentials(env, db_url)
 
         # ---- 2. SSL mode rules outside dev ----
-        problems += _validate_ssl_mode(env, self.database_ssl_mode)
+        problems += _validate_ssl_mode(env, self.database_ssl_mode, db_url)
 
         # ---- 3. database_ssl_ca_file must exist if given ----
         problems += _validate_ssl_ca_file(self.database_ssl_ca_file)
@@ -111,7 +122,7 @@ class DatabaseSettings(BaseSettings):
 
     @property
     def effective_ssl_mode(self) -> str:
-        """Return the effective TLS mode ('verify-full', 'require', 'disable')."""
+        """Return the effective TLS mode ('verify-full' or dev-only 'disable')."""
         mode = self.database_ssl_mode.strip().lower()
         if not mode:
             return "disable" if self.app_env.strip().lower() == "dev" else "verify-full"
@@ -152,22 +163,17 @@ class DatabaseSettings(BaseSettings):
         url = self.database_url.get_secret_value()
         if not url:
             return "", ""
-        after_scheme = url.split("://", 1)[-1] if "://" in url else url
-        at_idx = after_scheme.rfind("@")
-        if at_idx >= 0:
-            host_port = after_scheme[at_idx + 1:]
-        else:
-            host_port = after_scheme
-        hp_idx = host_port.find(":")
-        if hp_idx >= 0:
-            return host_port[:hp_idx], host_port[hp_idx + 1:]
-        return host_port, ""
+        parsed = urlparse(url)
+        try:
+            port = str(parsed.port or "")
+        except ValueError:
+            port = ""
+        return parsed.hostname or "", port
 
 
 class Settings(BaseSettings):
     """Full application settings, loaded from the process environment.
 
-    This is the original settings class used by the application at runtime.
     It includes all fields (storage, Redis, S3, R2, etc.) and the full
     validation suite. DatabaseSettings is a subset used by env.py.
     """
@@ -175,8 +181,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         extra="ignore",
         str_strip_whitespace=True,
-        env_file=_env_file_for_app_env(),
-        env_file_encoding="utf-8",
+        env_file=None,
+        protected_namespaces=(),
     )
 
     # --- Environment -------------------------------------------------------
@@ -187,9 +193,13 @@ class Settings(BaseSettings):
     max_image_width: int = 8192
     max_image_height: int = 8192
     max_image_pixels: int = 40_000_000
+    allowed_frontend_origins_csv: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173",
+        validation_alias="ALLOWED_FRONTEND_ORIGINS",
+    )
 
     # --- PostgreSQL --------------------------------------------------------
-    database_url: SecretStr = SecretStr(f"postgresql://{_DEFAULT_DB_CREDENTIALS}@localhost:5432/deepfake_detector")
+    database_url: SecretStr = SecretStr(_DEFAULT_DATABASE_URL)
     migration_database_url: SecretStr = SecretStr("")
 
     # SSL / TLS configuration
@@ -198,14 +208,23 @@ class Settings(BaseSettings):
 
     # Pooler mode
     database_pooled_endpoint: bool = False
-    database_pool_size: int = 20
-    database_max_overflow: int = 10
+
+    database_pool_size: int = 5
+    database_max_overflow: int = 5
     database_pool_pre_ping: bool = True
-    database_pool_recycle: int = 3600
+    database_pool_recycle: int = 1800
     database_echo: bool = False
+
+    # --- API authentication -------------------------------------------------
+    auth_jwt_secret: SecretStr = SecretStr("")
+    auth_jwt_issuer: str = ""
+    auth_jwt_audience: str = ""
+    google_oauth_client_id: str = ""
 
     # --- Redis -------------------------------------------------------------
     redis_url: SecretStr = SecretStr("")
+    redis_cache_ttl: int = 3600
+    redis_max_connections: int = 10
 
     # --- S3 / object storage ------------------------------------------------
     s3_enabled: bool = False
@@ -271,6 +290,21 @@ class Settings(BaseSettings):
             raise ValueError("FILE_STORAGE_TYPE must be 's3', 'local', or 'hybrid'")
         return value
 
+    @property
+    def allowed_frontend_origins(self) -> list[str]:
+        origins = []
+        for value in self.allowed_frontend_origins_csv.split(","):
+            origin = value.strip()
+            if not origin:
+                continue
+            parsed = urlparse(origin)
+            if not parsed.scheme or not parsed.netloc:
+                raise ValueError(
+                    f"Invalid CORS origin: {origin!r} (must have scheme and host)"
+                )
+            origins.append(origin)
+        return origins
+
     # --- Model-level validator -------------------------------------------
 
     @model_validator(mode="after")
@@ -278,12 +312,13 @@ class Settings(BaseSettings):
         problems: list[str] = []
         env = self.app_env.strip().lower()
         db_url = self.database_url.get_secret_value()
+        _ = self.allowed_frontend_origins
 
         # ---- 1. Default DB credentials rejected outside dev ----
         problems += _validate_default_db_credentials(env, db_url)
 
         # ---- 2. SSL mode rules outside dev ----
-        problems += _validate_ssl_mode(env, self.database_ssl_mode)
+        problems += _validate_ssl_mode(env, self.database_ssl_mode, db_url)
 
         # ---- 3. database_ssl_ca_file must exist if given ----
         problems += _validate_ssl_ca_file(self.database_ssl_ca_file)
@@ -309,9 +344,44 @@ class Settings(BaseSettings):
         problems += _validate_s3_enabled_region_bucket(
             self.s3_enabled, self.s3_region, self.s3_bucket_name
         )
+        if env != "dev" and self.s3_endpoint_url and not self.s3_endpoint_url.startswith("https://"):
+            problems.append("S3_ENDPOINT_URL must use https:// outside dev")
+        if env != "dev" and self.s3_enabled:
+            for name, value in (
+                ("S3_BUCKET_NAME", self.s3_bucket_name),
+                ("S3_REGION", self.s3_region),
+                ("S3_ENDPOINT_URL", self.s3_endpoint_url),
+            ):
+                if value and _is_placeholder(value):
+                    problems.append(
+                        f"{name} appears to be a placeholder; supply a real value "
+                        "when APP_ENV is not 'dev'"
+                    )
+        if (
+            env != "dev"
+            and "r2.cloudflarestorage.com" in self.s3_endpoint_url
+            and (
+                not self.s3_keys_static()
+                or _is_placeholder(self.s3_access_key_id.get_secret_value())
+                or _is_placeholder(self.s3_secret_access_key.get_secret_value())
+            )
+        ):
+            problems.append(
+                "Cloudflare R2 application storage requires both "
+                "S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY"
+            )
 
         # ---- 7. Outside dev: local-only storage rejected ----
         problems += _validate_local_storage_outside_dev(env, self.file_storage_type)
+        if (
+            env != "dev"
+            and self.file_storage_type in {"s3", "hybrid"}
+            and not self.s3_enabled
+        ):
+            problems.append(
+                "S3_ENABLED=true is required when FILE_STORAGE_TYPE is "
+                "'s3' or 'hybrid' outside dev"
+            )
 
         # ---- 8. R2 placeholder credentials outside dev ----
         r2_access = self.r2_access_key_id.get_secret_value()
@@ -333,6 +403,21 @@ class Settings(BaseSettings):
                     "R2 is enabled but required R2 credentials are missing: "
                     + ", ".join(missing_r2_settings)
                 )
+            for name, value in (
+                ("R2_ACCOUNT_ID", self.r2_account_id),
+                ("R2_BUCKET", self.r2_bucket),
+                ("R2_ENDPOINT_URL", self.r2_endpoint_url),
+            ):
+                if env != "dev" and value and _is_placeholder(value):
+                    problems.append(
+                        f"{name} appears to be a placeholder; supply a real value "
+                        "when APP_ENV is not 'dev'"
+                    )
+            if (
+                self.r2_endpoint_url
+                and not self.r2_endpoint_url.startswith("https://")
+            ):
+                problems.append("R2_ENDPOINT_URL must use https://")
         problems += _validate_r2_placeholder_outside_dev(env, r2_access, r2_secret)
 
         # ---- 9. Default R2 credentials outside dev ----
@@ -353,7 +438,7 @@ class Settings(BaseSettings):
 
     @property
     def effective_ssl_mode(self) -> str:
-        """Return the effective TLS mode ('verify-full', 'require', 'disable')."""
+        """Return the effective TLS mode ('verify-full' or dev-only 'disable')."""
         mode = self.database_ssl_mode.strip().lower()
         if not mode:
             return "disable" if self.app_env.strip().lower() == "dev" else "verify-full"
@@ -386,16 +471,12 @@ class Settings(BaseSettings):
         url = self.database_url.get_secret_value()
         if not url:
             return "", ""
-        after_scheme = url.split("://", 1)[-1] if "://" in url else url
-        at_idx = after_scheme.rfind("@")
-        if at_idx >= 0:
-            host_port = after_scheme[at_idx + 1:]
-        else:
-            host_port = after_scheme
-        hp_idx = host_port.find(":")
-        if hp_idx >= 0:
-            return host_port[:hp_idx], host_port[hp_idx + 1:]
-        return host_port, ""
+        parsed = urlparse(url)
+        try:
+            port = str(parsed.port or "")
+        except ValueError:
+            port = ""
+        return parsed.hostname or "", port
 
     def s3_keys_static(self) -> bool:
         """Return True when S3 credentials are static keys, not default chain."""
@@ -467,6 +548,9 @@ def _get_env(name: str, default: str = "") -> str:
     """Return env value, falling back to dev-only .env override."""
     if name in os.environ:
         return os.environ[name]
+    app_env = os.getenv("APP_ENV", "").strip().lower()
+    if app_env not in ("", "dev"):
+        return default
     return _env_override.get(name, default)
 
 
@@ -482,7 +566,7 @@ def build_settings() -> Settings:
     if app_env == "dev" and not database_url:
         database_url = _env_override.get(
             "DATABASE_URL",
-            f"postgresql://{_DEFAULT_DB_CREDENTIALS}@localhost:5432/deepfake_detector",
+            _DEFAULT_DATABASE_URL,
         )
 
     return Settings(
@@ -491,17 +575,27 @@ def build_settings() -> Settings:
         max_image_width=int(_get_env("MAX_IMAGE_WIDTH", "8192")),
         max_image_height=int(_get_env("MAX_IMAGE_HEIGHT", "8192")),
         max_image_pixels=int(_get_env("MAX_IMAGE_PIXELS", str(40_000_000))),
+        allowed_frontend_origins_csv=_get_env(
+            "ALLOWED_FRONTEND_ORIGINS",
+            "http://localhost:5173,http://127.0.0.1:5173",
+        ),
         database_url=database_url,
         migration_database_url=_get_env("MIGRATION_DATABASE_URL", ""),
         database_ssl_mode=_get_env("DATABASE_SSL_MODE", ""),
         database_ssl_ca_file=_get_env("DATABASE_SSL_CA_FILE", "") or None,
-        database_pool_size=int(_get_env("DATABASE_POOL_SIZE", "20")),
-        database_max_overflow=int(_get_env("DATABASE_MAX_OVERFLOW", "10")),
+        database_pool_size=int(_get_env("DATABASE_POOL_SIZE", "5")),
+        database_max_overflow=int(_get_env("DATABASE_MAX_OVERFLOW", "5")),
         database_pool_pre_ping=_parse_bool(_get_env("DATABASE_POOL_PRE_PING", "true")),
         database_echo=_parse_bool(_get_env("DATABASE_ECHO", "false")),
-        database_pool_recycle=int(_get_env("DATABASE_POOL_RECYCLE", "3600")),
+        database_pool_recycle=int(_get_env("DATABASE_POOL_RECYCLE", "1800")),
         database_pooled_endpoint=_parse_bool(_get_env("DATABASE_POOLED_ENDPOINT", "false")),
+        auth_jwt_secret=_get_env("AUTH_JWT_SECRET", ""),
+        auth_jwt_issuer=_get_env("AUTH_JWT_ISSUER", ""),
+        auth_jwt_audience=_get_env("AUTH_JWT_AUDIENCE", ""),
+        google_oauth_client_id=_get_env("GOOGLE_OAUTH_CLIENT_ID", ""),
         redis_url=_get_env("REDIS_URL", ""),
+        redis_cache_ttl=int(_get_env("REDIS_CACHE_TTL", "3600")),
+        redis_max_connections=int(_get_env("REDIS_MAX_CONNECTIONS", "10")),
         s3_enabled=_parse_bool(_get_env("S3_ENABLED", "false")),
         s3_endpoint_url=_get_env("S3_ENDPOINT_URL", ""),
         s3_access_key_id=_get_env("S3_ACCESS_KEY_ID", ""),
@@ -534,6 +628,21 @@ def build_settings() -> Settings:
         metadata_retention_days=int(_get_env("METADATA_RETENTION_DAYS", "30")),
         persistence_enabled=_parse_bool(_get_env("PERSISTENCE_ENABLED", "false")),
         retain_uploads_default=_parse_bool(_get_env("RETAIN_UPLOADS_DEFAULT", "false")),
+    )
+
+
+def build_database_settings() -> DatabaseSettings:
+    """Build migration settings from injected env and dev-only dotenv values."""
+    app_env = _get_env("APP_ENV", "dev").strip().lower()
+    return DatabaseSettings(
+        app_env=app_env,
+        database_url=_get_env("DATABASE_URL", _DEFAULT_DATABASE_URL),
+        migration_database_url=_get_env("MIGRATION_DATABASE_URL", ""),
+        database_ssl_mode=_get_env("DATABASE_SSL_MODE", ""),
+        database_ssl_ca_file=_get_env("DATABASE_SSL_CA_FILE", "") or None,
+        database_pooled_endpoint=_parse_bool(
+            _get_env("DATABASE_POOLED_ENDPOINT", "false")
+        ),
     )
 
 

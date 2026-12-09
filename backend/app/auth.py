@@ -1,9 +1,8 @@
-"""Bearer-token authentication for analysis history endpoints."""
+"""Bearer-token authentication for history and optional analysis ownership."""
 
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 from typing import Any, Optional, cast
 
@@ -11,6 +10,8 @@ import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
+
+from .settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +35,17 @@ def _unauthorized() -> HTTPException:
     )
 
 
-def get_current_principal(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
-) -> AuthenticatedPrincipal:
-    """Verify a bearer JWT and return its authenticated subject and roles."""
-    if credentials is None or credentials.scheme.lower() != "bearer":
+def _verify_credentials(
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> Optional[AuthenticatedPrincipal]:
+    if credentials is None:
+        return None
+    if credentials.scheme.lower() != "bearer":
         raise _unauthorized()
 
-    secret = os.getenv("AUTH_JWT_SECRET", "").strip()
-    issuer = os.getenv("AUTH_JWT_ISSUER", "").strip()
-    audience = os.getenv("AUTH_JWT_AUDIENCE", "").strip()
+    secret = settings.auth_jwt_secret.get_secret_value().strip()
+    issuer = settings.auth_jwt_issuer.strip()
+    audience = settings.auth_jwt_audience.strip()
     if len(secret) < 32 or not issuer or not audience:
         logger.error("JWT authentication is not configured with a strong key, issuer, and audience")
         raise _unauthorized()
@@ -75,6 +77,23 @@ def get_current_principal(
         roles.add(role)
 
     return AuthenticatedPrincipal(subject=subject, roles=frozenset(roles))
+
+
+def get_optional_principal(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+) -> Optional[AuthenticatedPrincipal]:
+    """Return a verified principal when credentials are supplied; otherwise None."""
+    return _verify_credentials(credentials)
+
+
+def get_current_principal(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+) -> AuthenticatedPrincipal:
+    """Verify a bearer JWT and require an authenticated subject."""
+    principal = _verify_credentials(credentials)
+    if principal is None:
+        raise _unauthorized()
+    return principal
 
 
 def get_current_user(

@@ -1122,7 +1122,7 @@ def inspect_face_metadata(path: Path) -> tuple[dict[str, Any], list[dict[str, st
                     f"Face metadata has a non-integer label at row {line_number}."
                 ) from exc
             expected = {"REAL": 1, "FAKE": 0}.get(label)
-            if expected is None or numeric != expected:
+            if expected is None or numeric != expected:  # Validates label matches expected numeric encoding
                 raise KaggleDatasetError(
                     f"Face metadata label pair is inconsistent at row {line_number}."
                 )

@@ -6,7 +6,7 @@ import hashlib
 import io
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -77,9 +77,22 @@ class StorageManager:
                 self._s3_client.head_bucket(Bucket=self.s3_bucket)
                 logger.info(f"S3 client initialized: bucket={self.s3_bucket}")
             except (BotoCoreError, ClientError) as exc:
+                # Only hybrid/local modes may silently fall back to local storage.
+                # Pure-S3 mode must surface the failure so ops is alerted instead of
+                # silently writing to ephemeral local disk (data-loss risk).
+                if self.storage_type == "s3":
+                    self.s3_enabled = False
+                    logger.error(f"S3 initialization failed and storage_type is 's3': {exc}. Raising so data is not silently written to local disk.")
+                    raise
                 logger.warning(f"S3 initialization failed: {exc}. Falling back to local storage.")
                 self.s3_enabled = False
         return self._s3_client
+
+    def close(self) -> None:
+        """Release the underlying S3 client so it can be garbage collected."""
+        if self._s3_client is not None:
+            self._s3_client = None
+            logger.info("S3 client released")
 
     def _generate_s3_key(self, prefix: str, filename: str, sha256_hash: str) -> str:
         """
@@ -87,7 +100,7 @@ class StorageManager:
 
         Format: prefix/YYYY/MM/DD/hash[:8]/filename
         """
-        now = datetime.utcnow()
+        now = datetime.now(timezone.utc)
         date_path = now.strftime("%Y/%m/%d")
         hash_prefix = sha256_hash[:8]
         return f"{prefix}/{date_path}/{hash_prefix}/{filename}"
@@ -122,7 +135,7 @@ class StorageManager:
                         Metadata={
                             "sha256": sha256_hash,
                             "original_filename": filename,
-                            "upload_timestamp": datetime.utcnow().isoformat(),
+                            "upload_timestamp": datetime.now(timezone.utc).isoformat(),
                         },
                     )
                     logger.info(f"Uploaded to S3: {s3_key}")

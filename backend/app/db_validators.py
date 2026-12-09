@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from pydantic import SecretStr
 
@@ -76,25 +77,38 @@ def _validate_default_db_credentials(env: str, db_url: str) -> list[str]:
     return []
 
 
-def _validate_ssl_mode(env: str, ssl_mode: Optional[str]) -> list[str]:
+def _validate_ssl_mode(
+    env: str,
+    ssl_mode: Optional[str],
+    database_url: str = "",
+) -> list[str]:
     """Return list of error msgs for invalid SSL mode, else empty."""
     if not ssl_mode:
         ssl_mode = "disable" if env == "dev" else "verify-full"
+    ssl_mode = ssl_mode.strip().lower()
+    database_host = (urlparse(database_url).hostname or "").lower()
+    local_hosts = {"localhost", "127.0.0.1", "::1", "postgres"}
 
     problems: list[str] = []
     if env != "dev" and ssl_mode == "disable":
         problems.append(
             "database_ssl_mode='disable' is not allowed outside dev; "
-            "use 'verify-full' or 'require'"
+            "use 'verify-full'"
         )
-    if env != "staging" and ssl_mode == "require":
+    elif env == "dev" and ssl_mode == "disable" and database_host not in local_hosts:
         problems.append(
-            "database_ssl_mode='require' is allowed only when "
-            "APP_ENV is 'staging'; use 'verify-full' for production"
+            "database_ssl_mode='disable' is only allowed for a local dev "
+            "database; use 'verify-full' for remote databases"
+        )
+    if ssl_mode == "require":
+        problems.append(
+            "database_ssl_mode='require' does not verify certificates or "
+            "hostnames; use 'verify-full' (or 'disable' for a local-only "
+            "dev database)"
         )
     if ssl_mode not in ("verify-full", "require", "disable", ""):
         problems.append(
-            "database_ssl_mode must be one of: 'verify-full', 'require', 'disable'"
+            "database_ssl_mode must be one of: 'verify-full', 'require', or 'disable'"
         )
     return problems
 
@@ -168,7 +182,7 @@ def _validate_r2_placeholder_outside_dev(env: str, r2_access: Optional[str], r2_
 # env-file loading (shared)
 # ---------------------------------------------------------------------------
 
-def load_env_if_dev() -> dict[str, str]:
+def load_env_if_dev(env_file: Optional[str | Path] = None) -> dict[str, str]:
     """Load .env file only when APP_ENV is dev or unset.
 
     Returns a dict of env entries; never reads .env in staging/prod.
@@ -176,7 +190,11 @@ def load_env_if_dev() -> dict[str, str]:
     app_env = os.getenv("APP_ENV", "").strip().lower()
     if app_env not in ("", "dev"):
         return {}
-    env_path = Path(__file__).resolve().parents[2] / ".env"
+    env_path = (
+        Path(env_file)
+        if env_file is not None
+        else Path(__file__).resolve().parents[2] / ".env"
+    )
     if not env_path.is_file():
         return {}
     env_vars: dict[str, str] = {}

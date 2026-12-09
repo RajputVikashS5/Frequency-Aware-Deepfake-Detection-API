@@ -4,7 +4,7 @@ import { Trash2, ExternalLink, Image as ImageIcon } from 'lucide-react';
 import PredictionBadge from '../common/PredictionBadge';
 import { formatDate, formatBytes } from '../../utils/formatters';
 
-export default function HistoryTable({ records, onDeleteItem }) {
+export default function HistoryTable({ records, onDeleteItem, deletingId }) {
   if (!records || records.length === 0) return null;
 
   return (
@@ -91,8 +91,10 @@ export default function HistoryTable({ records, onDeleteItem }) {
                     <button
                       type="button"
                       onClick={() => onDeleteItem(item.id)}
+                      disabled={deletingId === item.id}
                       className="p-1 text-slate-400 hover:text-red-400 transition-colors"
                       title="Delete record"
+                      aria-label={`Delete ${item.filename}`}
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>

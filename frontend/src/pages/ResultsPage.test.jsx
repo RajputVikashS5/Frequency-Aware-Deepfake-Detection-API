@@ -10,7 +10,7 @@ describe('ResultsPage Component', () => {
     vi.clearAllMocks();
   });
 
-  it('renders diagnostic inspection result: displays diagnostic banner and hides classification card', () => {
+  it('renders diagnostic inspection result: displays diagnostic banner and hides classification card', async () => {
     const mockDiagnosticResult = {
       id: 'diag-test-456',
       timestamp: '2026-10-28T12:00:00.000Z',
@@ -43,7 +43,7 @@ describe('ResultsPage Component', () => {
       modelVersion: 'ResNet18-FFT-DWT-v1.0-diag',
     };
 
-    vi.spyOn(analysisService, 'getAnalysisById').mockReturnValue(mockDiagnosticResult);
+    vi.spyOn(analysisService, 'getAnalysisById').mockResolvedValue(mockDiagnosticResult);
 
     render(
       <MemoryRouter initialEntries={['/results/diag-test-456']}>
@@ -54,9 +54,7 @@ describe('ResultsPage Component', () => {
     );
 
     // 1. Diagnostic Banner is present
-    expect(
-      screen.getByText(/diagnostic output — not a validated model prediction/i)
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/diagnostic output — not a validated model prediction/i)).toBeInTheDocument();
 
     // 2. Diagnostic Only badge is rendered
     expect(screen.getByText(/diagnostic only/i)).toBeInTheDocument();
@@ -76,7 +74,7 @@ describe('ResultsPage Component', () => {
     ).toBeInTheDocument();
   });
 
-  it('renders classification card only when real model inference is available', () => {
+  it('renders classification card only when real model inference is available', async () => {
     const mockDemoResult = {
       id: 'demo-test-789',
       timestamp: '2026-10-28T12:00:00.000Z',
@@ -107,7 +105,7 @@ describe('ResultsPage Component', () => {
       modelVersion: 'rgb-resnet18:test',
     };
 
-    vi.spyOn(analysisService, 'getAnalysisById').mockReturnValue(mockDemoResult);
+    vi.spyOn(analysisService, 'getAnalysisById').mockResolvedValue(mockDemoResult);
 
     render(
       <MemoryRouter initialEntries={['/results/demo-test-789']}>
@@ -118,7 +116,7 @@ describe('ResultsPage Component', () => {
     );
 
     // Classification Verdict card and score cards should be rendered
-    expect(screen.getByText(/forensic classification verdict/i)).toBeInTheDocument();
+    expect(await screen.findByText(/forensic classification verdict/i)).toBeInTheDocument();
     expect(screen.getByText(/fake \/ manipulated/i)).toBeInTheDocument();
     expect(screen.getByText(/88.6%/i)).toBeInTheDocument();
     expect(screen.getByText(/spatial rgb branch/i)).toBeInTheDocument();
@@ -126,8 +124,8 @@ describe('ResultsPage Component', () => {
     expect(screen.getByText(/wavelet \(dwt\) branch/i)).toBeInTheDocument();
   });
 
-  it('shows empty state when analysis record is not found', () => {
-    vi.spyOn(analysisService, 'getAnalysisById').mockReturnValue(null);
+  it('shows empty state when analysis record is not found', async () => {
+    vi.spyOn(analysisService, 'getAnalysisById').mockResolvedValue(null);
 
     render(
       <MemoryRouter initialEntries={['/results/nonexistent-id']}>
@@ -137,12 +135,12 @@ describe('ResultsPage Component', () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByText(/analysis record not found/i)).toBeInTheDocument();
+    expect(await screen.findByText(/analysis record not found/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /inspect new image/i })).toBeInTheDocument();
   });
 
-  it('explains why the source image is unavailable for a retained history record', () => {
-    vi.spyOn(analysisService, 'getAnalysisById').mockReturnValue({
+  it('explains why the source image is unavailable for a retained history record', async () => {
+    vi.spyOn(analysisService, 'getAnalysisById').mockResolvedValue({
       id: 'history-test-123',
       timestamp: '2026-10-28T12:00:00.000Z',
       isDiagnostic: true,
@@ -160,6 +158,6 @@ describe('ResultsPage Component', () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByText(/original image is not retained after this session for privacy/i)).toBeInTheDocument();
+    expect(await screen.findByText(/original image is not retained after this session for privacy/i)).toBeInTheDocument();
   });
 });
