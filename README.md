@@ -1,717 +1,572 @@
 # Frequency-Aware Deepfake Image Detection and Forensics
 
-A research-focused project investigating whether **RGB/spatial
-features** and **FFT frequency-domain features** can be combined to
-classify an individual image as likely real or likely manipulated.
+A research-focused project investigating whether **RGB/spatial features** and
+**FFT frequency-domain features** can be combined to classify a single image as
+likely real or likely manipulated. The API ships two independent detection
+tasks, each backed by a three-branch model family (RGB baseline, FFT baseline,
+and RGB+FFT fusion):
 
-> **Current scope: image detection only.** The website accepts
-> individual images. Video upload, video processing, frame timelines,
-> temporal models, and video-level predictions are out of scope.
-> Video-origin datasets may be used only to prepare still images
-> offline, subject to their access terms; samples from the same source
-> video must remain in the same data split.
+- **`ai_generated_vs_real`** — AI-generated (AI-to-human) versus real images,
+  run on the full uploaded image.
+- **`face_manipulation`** — face-manipulated versus authentic frames, run on
+  an auto-detected face crop.
 
-This is an experimental educational project. A model prediction is not
-proof that an image is authentic or manipulated.
+> **Current scope: image detection only.** The website accepts individual
+> images. Video upload, frame extraction at inference time, temporal models,
+> and video-level predictions are out of scope. Video-origin datasets may be
+> used only to prepare still images offline, subject to their access terms;
+> samples from the same source video stay in the same data split.
+
+This is an experimental educational project. **A model prediction is not proof
+that an image is authentic or manipulated.** Scores are uncalibrated model
+probabilities unless the checkpoint metadata says otherwise.
+
+---
 
 ## Table of contents
 
--   [Project overview](#project-overview)
--   [Current status](#current-status)
--   [Features](#features)
--   [Technology stack](#technology-stack)
--   [Image-detection architecture](#image-detection-architecture)
--   [Repository structure](#repository-structure)
--   [Development roadmap](#development-roadmap)
--   [Dataset and data-leakage
-    strategy](#dataset-and-data-leakage-strategy)
--   [Evaluation plan](#evaluation-plan)
--   [Frontend and API contract](#frontend-and-api-contract)
--   [Installation and run commands](#installation-and-run-commands)
--   [Testing and reproducibility](#testing-and-reproducibility)
--   [Limitations and responsible use](#limitations-and-responsible-use)
+1. [Project overview](#project-overview)
+2. [Current status](#current-status)
+3. [Model checkpoints](#model-checkpoints)
+4. [How detection works](#how-detection-works)
+5. [Technology stack](#technology-stack)
+6. [Repository structure](#repository-structure)
+7. [Installation and setup](#installation-and-setup)
+8. [Configuration (.env)](#configuration-env)
+9. [API reference](#api-reference)
+10. [Authentication](#authentication)
+11. [Frontend](#frontend)
+12. [Training, retraining, and evaluation](#training-retraining-and-evaluation)
+13. [Testing](#testing)
+14. [Datasets and data-leakage strategy](#datasets-and-data-leakage-strategy)
+15. [Limitations and responsible use](#limitations-and-responsible-use)
+16. [Troubleshooting](#troubleshooting)
+17. [Documentation map](#documentation-map)
+
+---
 
 ## Project overview
 
 ### Problem statement
 
-Manipulated and AI-generated images can look realistic. This project
-studies whether frequency-domain information provides useful evidence
-alongside conventional RGB image features. The research compares an
-RGB-only baseline, an FFT-only baseline, and a combined RGB + FFT model.
+Manipulated and AI-generated images can look realistic. This project studies
+whether frequency-domain information provides useful evidence alongside
+conventional RGB image features. Each detection task compares an RGB-only
+baseline, an FFT-only baseline, and a combined RGB + FFT fusion model trained
+independently on the same splits and metric definitions.
 
 This is a hypothesis to test, not an assumption: compression, resizing,
 sharpening, and camera processing can also affect frequency patterns.
 
-### Objectives
-
-1.  Accept and validate a single image.
-2.  Build an RGB-based classifier.
-3.  Compute and inspect FFT magnitude representations.
-4.  Build an FFT-based baseline classifier.
-5.  Combine RGB and FFT features in a fusion model.
-6.  Compare models with consistent data splits and metrics.
-7.  Display predictions and available forensic visualizations in a local
-    web interface.
-8.  Document implemented, mocked, tested, and planned functionality
-    honestly.
-
 ### Out of scope
 
--   Video upload and video analysis.
--   Inference-time frame extraction.
--   Suspicious-frame timelines.
--   Temporal GRU/Transformer models.
--   Video-level predictions and video-forensics reports.
+- Video upload and video analysis
+- Inference-time frame extraction
+- Suspicious-frame timelines or temporal GRU/Transformer models
+- Video-level predictions and video-forensics reports
 
 ## Current status
 
-The statuses below reflect the current repository and the validation
-commands recorded for this implementation.
+| Area | Status |
+|---|---|
+| FastAPI backend (upload, validation, diagnostics, inference) | Implemented and tested |
+| Model checkpoints (6 configured: 3 per task) | Trained locally under `experiments/` (git-ignored); wire up via `.env` |
+| Real RGB/FFT/fusion inference in the API | Implemented; loads independently configured checkpoints, never fabricates results |
+| Hybrid storage (PostgreSQL + Redis + S3/MinIO) | Implemented, with Docker Compose dev stacks |
+| Google sign-in + owner-scoped analysis history | Implemented in backend and frontend |
+| React + Vite frontend (demo + live API modes) | Implemented |
+| Kaggle 2026 datasets (AI-generated, deepfake-2026) | Trained with 6 production checkpoints + 3 smoke variants |
+| FaceForensics++ retraining | Dataset prepared (1,140 frames), retraining documented in `RETRAINING_GUIDE.md` |
 
-  -----------------------------------------------------------------------------
-  Area                          Status from available   Required follow-up
-                                project notes           
-  ----------------------------- ----------------------- -----------------------
-  README and project            Being revised           Keep the project
-  specification                                         image-only.
+**Status rule:** file presence alone does not prove a feature works. Metric
+numbers in this README are regenerated from the committed experiment reports
+under `experiments/` and are labeled with their split sizes; nothing here is
+claimed for a checkpoint that has not actually been trained.
 
-  React + Vite frontend         Present                 Verify frontend build
-  scaffold                                              and run a production
-                                                        build.
+## Model checkpoints
 
-  Home and image upload pages   Reported implemented    Verify upload, preview,
-                                                        and validation.
+Six model checkpoints are wired into the API, three per detection task. Each
+checkpoint is an independent ResNet-18 based model (the fusion model uses two
+ResNet-18 branches). Checkpoints are **not committed to Git** (`experiments/`
+and `*.pt` are git-ignored); point the environment variables below at files on
+your machine, train your own, or obtain them from the dataset authors.
 
-  Results and FFT viewer        Exists / needs          Confirm score handling,
-                                verification            FFT display, and error
-                                                        states.
+| Env variable | Task | Model | Default path (relative to repo root) |
+|---|---|---|---|
+| `AI_RGB_MODEL_CHECKPOINT_PATH` | `ai_generated_vs_real` | RGB ResNet-18 | `experiments/kaggle-2026/ai-generated-kaggle/rgb-full/ai_vs_human-rgb-resnet18-best.pt` |
+| `AI_FFT_MODEL_CHECKPOINT_PATH` | `ai_generated_vs_real` | FFT ResNet-18 | `experiments/kaggle-2026/ai-generated-kaggle/fft-full/ai_vs_human-fft-resnet18-best.pt` |
+| `AI_FUSION_MODEL_CHECKPOINT_PATH` | `ai_generated_vs_real` | RGB+FFT fusion | `experiments/kaggle-2026/ai-generated-kaggle/fusion-full/ai_vs_human-fusion-resnet18-best.pt` |
+| `DEEPFAKE_RGB_MODEL_CHECKPOINT_PATH` | `face_manipulation` | RGB ResNet-18 | `experiments/kaggle-2026/deepfake-2026/rgb/deepfake_2026-rgb-resnet18-best.pt` |
+| `DEEPFAKE_FFT_MODEL_CHECKPOINT_PATH` | `face_manipulation` | FFT ResNet-18 | `experiments/kaggle-2026/deepfake-2026/fft/deepfake_2026-fft-resnet18-best.pt` |
+| `DEEPFAKE_FUSION_MODEL_CHECKPOINT_PATH` | `face_manipulation` | RGB+FFT fusion | `experiments/kaggle-2026/deepfake-2026/fusion/deepfake_2026-fusion-resnet18-best.pt` |
 
-  Authenticated server history  Implemented in frontend Verify owner-scoped
-                                flow; UI flow tests      list/detail/delete,
-                                cover upload-to-delete   and configure the
-                                                        trusted JWT issuer.
+Two more variables complete the setup:
 
-  Methodology page              Reported implemented    Keep explanations
-                                                        image-specific.
+- `MODEL_CHECKPOINT_PATH` / `MODEL_VERSION` — the default RGB checkpoint and its
+  reported version string (e.g. `deepfake-2026-rgb-resnet18-v1-local-gpu`).
+- `DEFAULT_DETECTION_TASK` — task used when the client does not request one
+  (`face_manipulation` or `ai_generated_vs_real`).
 
-  Live authentication           Bearer-token and        Configure Google
-                                Google sign-in          OAuth client ID and
-                                exchange; API issues    backend JWT signing
-                                its own short-lived JWT settings.
+Each checkpoint carries task metadata. The backend validates that a
+checkpoint's declared task matches its registry before it is used, so a
+mis-wired checkpoint fails safely instead of returning verdicts for the wrong
+task.
 
-  Demo/API service separation   Reported present        Verify demo labels and
-                                                        API error behavior.
+### Experiment results (from committed reports)
 
-  `FRONTEND_DOCUMENTATION.md`   Previously reported     Create/update it with
-                                missing                 actual implementation
-                                                        details.
+Test-set metrics from `experiments/kaggle-2026/*/  *-report.json`. Small
+test sets are explicitly flagged: sets under 200 images are **not
+statistically meaningful** (the non-`-full` AI-generated variants use a 50
+image smoke test set).
 
-  Python environment and        Python 3.11 venv        Keep dependencies
-  image dataset pipeline        configured; Phase 3    reproducible and run
-                                implemented and tested  focused tests.
+| Checkpoint (report) | Test accuracy | Test ROC-AUC | Test set size |
+|---|---|---|---|
+| `ai-generated-kaggle/rgb-full` | 0.992 | 0.9997 | 1000 |
+| `ai-generated-kaggle/fft-full` | 0.841 | 0.9229 | 1000 |
+| `ai-generated-kaggle/fusion-full` | 0.982 | 0.9992 | 1000 |
+| `deepfake-2026/rgb` | 0.996 | 0.9998 | 1103 |
+| `deepfake-2026/fft` | 0.989 | 0.9979 | 1103 |
+| `deepfake-2026/fusion` | 0.993 | 0.9995 | 1103 |
 
-  FastAPI image                 Needs audit             Implement and test
-  upload/validation API                                 missing endpoints and
-                                                        validation.
+Smoke variants (`rgb`, `fft`, `fusion` under `ai-generated-kaggle`) use 180
+train / 26 val / 50 test images and are for pipeline verification only, not
+for accuracy claims.
 
-  Real RGB/FFT/fusion inference Not verified; treat as  Do not fabricate
-                                not implemented until   predictions.
-                                proven                  
+## How detection works
 
-  Training and evaluation       Not reported as         Publish metrics only
-  results                       complete                after actual
-                                                        experiments.
-  -----------------------------------------------------------------------------
+```mermaid
+flowchart TD
+    A[User uploads one image] --> B[Frontend validation and preview]
+    B --> C[POST /api/v1/analyze]
+    C --> D[Server-side image validation]
+    D --> E[Forensic diagnostics: face crop, FFT spectrum, DWT, ELA, spectral profile]
+    E --> F[AI-generated task: RGB + FFT + fusion models on the full image]
+    E --> G[Face-manipulation task: RGB + FFT + fusion models on the face crop]
+    F --> H[Per-task verdict and model-agreement]
+    G --> H
+    H --> I[AnalysisResponse with predictions, scores, and diagnostic visualizations]
+    I --> J[Results page, optional persistence to PostgreSQL + S3]
+```
 
-**Status rule:** File presence alone does not prove a feature works.
-Update statuses only after code inspection and relevant checks.
-
-## Features
-
-### Frontend scope
-
--   Home/landing page.
--   Single-image upload, preview, and validation.
--   Loading, error, and empty states.
--   Results page with prediction and score fields when provided.
--   FFT magnitude-spectrum viewer.
--   Authenticated, owner-scoped server analysis history; old browser-local
-    records remain read-only and are not imported.
--   Downloadable or printable report.
--   About/methodology page.
--   Demo sign-in, verified live bearer-token sign-in, and Google sign-in that
-    exchanges a verified Google ID token for a short-lived API JWT.
--   Explicit demo labels whenever mock data is shown.
-
-### Research scope
-
--   RGB-only baseline.
--   FFT-only baseline.
--   RGB + FFT fusion.
--   Optional DWT wavelet analysis after the core baselines.
--   Evaluation and robustness tests.
--   Integration of actual model inference into the API.
+- **Diagonistics are always produced** (face crop, 2D FFT log-magnitude
+  spectrum, Haar DWT subband energies, ELA heatmap, radial spectral-energy
+  decay). Diagnostics never become a classification verdict on their own.
+- **Inference is branch-aware.** Each of the six checkpoints runs
+  independently; a missing or unloaded checkpoint is reported as
+  unavailable, and a face-manipulation task is skipped (reported as not
+  applicable) when no face is detected. The per-task verdict aggregates the
+  available branches and a `model_agreement` field reports how many branches
+  agree.
+- **Scores are uncalibrated probabilities** with a configured uncertainty band
+  (default 0.35–0.65 → `inconclusive`) and an in-domain warning when input
+  resolution differs from the training contract.
+- **No fabricated results.** Until a checkpoint loads, the API reports
+  inference as unavailable rather than returning a fake real/fake label.
 
 ## Technology stack
 
-  -----------------------------------------------------------------------
-  Technology                          Purpose
-  ----------------------------------- -----------------------------------
-  Python 3.11                         Image processing, model
-                                      development, evaluation.
+| Technology | Purpose |
+|---|---|
+| Python 3.11, PyTorch, TorchVision | Model training, inference, ResNet-18 backbones |
+| FastAPI / Uvicorn | Image API, auth, history, local ASGI server |
+| SQLAlchemy 2.0 (async), Alembic, `asyncpg`/PostgreSQL | Prediction records, analytics, audit log; versioned migrations |
+| Redis | Result caching and atomic rate limiting |
+| S3 / MinIO (boto3) | Object storage for originals and forensic artifacts; presigned URLs |
+| Pillow, OpenCV, NumPy, SciPy, PyWavelets | Decoding, face detection, FFT/DWT/spectral features |
+| React 19 / Vite / Tailwind CSS, React Router, Axios, Recharts | Forensic dashboard frontend (demo + live API modes) |
+| pytest, Vitest + React Testing Library | Backend and frontend tests |
 
-  PyTorch                             Model training and inference.
-
-  TorchVision                         Image transforms and CNN backbones
-                                      such as ResNet18.
-
-  Pillow                              Backend image decoding and
-                                      validation.
-
-  OpenCV                              Optional image-processing
-                                      utilities; no video ingestion in
-                                      this scope.
-
-  NumPy / SciPy                       Numerical and signal-processing
-                                      operations.
-
-  PyWavelets                          Optional future DWT features.
-
-  scikit-learn                        Classification metrics and
-                                      evaluation.
-
-  Pandas                              Dataset metadata and experiment
-                                      summaries.
-
-  Matplotlib                          FFT and experiment visualizations.
-
-  pytest                              Backend and ML utility tests.
-
-  FastAPI / Uvicorn                   Image API and local ASGI server.
-
-  React / Vite                        Frontend and development/build
-                                      tooling.
-
-  Tailwind CSS                        Responsive UI styling.
-
-  React Router                        Multipage navigation.
-
-  Axios                               API requests when API mode is
-                                      enabled.
-
-  Lucide React                        UI icons.
-
-  Vitest / React Testing Library      Frontend tests if configured.
-
-  Git / GitHub / VS Code              Version control and development.
-  -----------------------------------------------------------------------
-
-Install only dependencies needed by the current implementation. Install
-PyTorch using the official selector:
-https://pytorch.org/get-started/locally/
-
-## Image-detection architecture
-
-``` mermaid
-flowchart TD
-    A[User selects one image] --> B[Frontend validation and preview]
-    B --> C[FastAPI upload endpoint]
-    C --> D[Server-side image validation]
-    D --> E[Validated image]
-    E --> F[RGB branch: spatial features]
-    E --> G[FFT branch: frequency features]
-    F --> H[Feature fusion]
-    G --> H
-    H --> I[Classification head]
-    I --> J[Prediction and available scores]
-    J --> K[Results page and report]
-```
-
-Until a trained model is connected, the API may validate an image
-without making a prediction. It must report inference as unavailable
-rather than returning a fabricated real/fake result.
-
-### Planned model variants
-
-1.  **RGB baseline:** a CNN such as ResNet18 processes the original
-    image.
-2.  **FFT baseline:** a CNN processes a normalized FFT magnitude
-    representation.
-3.  **RGB + FFT fusion:** combines learned features before
-    classification.
-4.  **Optional DWT variant:** tests wavelet subbands after the core
-    baselines.
-
-Verify actual tensor shapes and preprocessing conventions in code.
+Install only the dependencies you need for the part you are running. Install
+PyTorch with the official selector: https://pytorch.org/get-started/locally/
 
 ## Repository structure
 
-This is a target structure, not a requirement to create empty
-placeholders or rewrite working files.
-
-``` text
-project-root/
-├── README.md
-├── FRONTEND_DOCUMENTATION.md
-├── .gitignore
-├── backend/
-│   ├── app/
-│   │   ├── main.py
-│   │   ├── config.py
-│   │   ├── api/routes/
-│   │   ├── schemas/
-│   │   ├── services/
-│   │   └── core/
-│   ├── tests/
-│   ├── .env.example
+```text
+.
+├── backend/               # FastAPI application
+│   ├── app/               # main.py, settings, model registry, routes, storage, auth
+│   ├── training/          # rgb/fft/fusion baselines, evaluate, checkpoint io
+│   ├── migrations/        # Alembic migrations
 │   └── README.md
-├── frontend/
-│   ├── package.json
-│   ├── .env.example
-│   ├── README.md
-│   └── src/
-├── configs/
-├── data/metadata/
-├── scripts/
-├── src/
-│   ├── preprocessing/fft.py
-│   ├── preprocessing/dwt.py
-│   ├── datasets/
-│   ├── models/rgb_model.py
-│   ├── models/fft_model.py
-│   ├── models/fusion_model.py
-│   ├── training/
-│   └── evaluation/
-├── checkpoints/
-└── experiments/
+├── frontend/              # React + Vite + Tailwind forensic dashboard
+├── data/                  # raw + prepared datasets (git-ignored)
+├── experiments/           # trained checkpoints and reports (git-ignored)
+│   └── kaggle-2026/       # ai-generated-kaggle + deepfake-2026 model families
+├── external_datasets/     # held-out external test sets (git-ignored)
+├── evaluation_results/    # external-evaluation outputs (git-ignored)
+├── scripts/               # maintenance utilities (register_model_versions, migrate_checkpoint, smoke_test, ...)
+├── deploy/sql/            # database role grants
+├── docs/                  # cloud configuration, storage guides, audits
+├── reports/               # audit/validation reports
+├── tests/                 # root-level backend test suite
+├── docker-compose.yml     # legacy local stack: PostgreSQL 5432, Redis 6379, MinIO 9000/9001
+├── docker-compose.dev.yml # dev-only stack: PostgreSQL 5433, MinIO 9100/9101
+├── requirements.txt
+└── .env.example           # configuration template (placeholders only)
 ```
 
-Keep datasets, uploaded images, environment files, and large model
-checkpoints out of Git unless explicitly required.
+Keep datasets, uploaded images, environment files, and model checkpoints out
+of Git. `experiments/`, `data/raw|metadata|processed`, `external_datasets/`,
+and `evaluation_results/` are all git-ignored.
 
-## Development roadmap
+## Installation and setup
 
-### Phase 0 --- Specification and workspace setup
+Commands are Windows PowerShell examples; verify them against your platform.
 
-**Status: documentation revised; verify repository setup.**
+### 1. Prerequisites
 
--   Define image-only scope.
--   Keep `.gitignore` and environment examples accurate.
--   Remove video-focused instructions from the active plan.
+- Python 3.11, Node.js >= 18 / npm >= 9
+- Docker (for the local PostgreSQL/MinIO/Redis stacks)
 
-### Phase 1 --- Multipage frontend
-
-**Status: reported as substantially implemented; verify gaps.**
-
--   Home, Analyze, Results, History, and About pages.
--   Login/Register UI if required.
--   Image upload, preview, and client validation.
--   Demo mode with clear labels.
--   FFT visualization UI and working report download/print.
--   Create/update `FRONTEND_DOCUMENTATION.md`.
--   Run frontend tests and production build.
-
-### Phase 2 --- FastAPI backend foundation
-
-**Status: implemented and tested as the Phase A foundation.**
-
--   Configure FastAPI and Uvicorn.
--   Implement `GET /health`.
--   Implement `POST /api/v1/analyze` for a single image.
--   Validate actual image content, format, size, dimensions, and pixel
-    count.
--   Add request-size protections and safe decoding.
--   Define stable request/response schemas.
--   Add centralized error handling and configurable CORS.
--   Return an explicit inference-unavailable response until a real model
-    exists.
--   Add automated backend tests and `backend/README.md`.
--   Keep `/predict` only as a deprecated compatibility alias.
--   Do not return classification, confidence, calibrated probability, or
-    model version until a verified checkpoint is loaded.
--   Keep Cloudflare R2 disabled and disconnected from user-image handling.
-
-**Acceptance criteria:** the API starts; health works; valid images are
-accepted; invalid, corrupted, unsupported, and oversized uploads are
-rejected safely; tests verify response contracts. A trained model is not
-required for this phase.
-
-### Phase 3 --- Image dataset and preprocessing
-
-**Status: implemented and tested.**
-
--   Select a permitted image dataset or prepare still images from an
-    authorized research dataset.
--   Preserve source/identity metadata where available.
--   Split by source image; if frames come from videos, keep all frames
-    from one source video in the same split.
--   Create reproducible metadata and preprocessing scripts.
--   Validate labels, duplicates, dimensions, and split integrity.
--   `backend/app/prepare_dataset.py` validates `data/raw/real` and
-    `data/raw/fake`, then writes `train.csv`, `val.csv`, `test.csv`, and
-    `report.json`.
--   RGB preprocessing returns configurable float32 CHW arrays at 224 x 224.
--   FFT preprocessing returns centered, stable, normalized log-magnitude maps.
-
-### Phase 4 --- RGB baseline
-
-**Status: implemented for CIFAKE; blocked for the mixed
-FaceForensics++ export pending subset and source-group decisions.**
-
-Phase 4 uses two independent RGB-only ResNet-18 tasks:
-
-- FaceForensics++-derived still images: authentic (`real`, label `0`) versus
-  validated manipulated (`fake`, label `1`) frames. A valid
-  `frame-manifest.csv` with official source-video and manipulation metadata is
-  required before training.
-- CIFAKE: real images (`real`, label `0`) versus AI-generated images (`fake`,
-  label `1`). Its held-out `external-test.csv` is never used for training or
-  model selection.
-
-Run preflight without training:
+### 2. Python environment
 
 ```powershell
-.\.venv\Scripts\python.exe -m backend.training.rgb_baseline `
-  --task cifake --manifest-dir data\metadata\cifake-image-v1 `
-  --output-dir experiments\rgb-baseline --preflight-only
-```
-
-Train a task with pretrained ImageNet ResNet-18 weights:
-
-```powershell
-.\.venv\Scripts\python.exe -m backend.training.rgb_baseline `
-  --task cifake --manifest-dir data\metadata\cifake-image-v1 `
-  --output-dir experiments\rgb-baseline --epochs 5 --batch-size 16 --seed 42
-```
-
-The command saves an independent checkpoint, configuration, history, and
-validation-selected test report under `experiments\rgb-baseline/`. Training
-uses 224 x 224 RGB inputs, ImageNet normalization, AdamW, deterministic seeds,
-and group-leakage/missing-image/duplicate preflight checks. The API remains
-diagnostic-only until a separately reviewed checkpoint is intentionally wired
-into inference. No FFT, fusion, video inference, or frontend changes are part
-of this phase.
-
-### Phase 5 --- FFT preprocessing and baseline
-
-**Status: implemented for the CIFAKE task as a separate one-epoch CPU
-baseline; not completed for the blocked face-manipulation task.**
-
-The FFT input contract is deterministic and separate from diagnostic
-visualizations: decode as RGB, convert to Pillow grayscale, resize to
-224 x 224, compute `fft2` and `fftshift`, apply `log1p(abs(fft))`, normalize
-each image to `[0, 1]`, and repeat the single channel three times for the
-standard ResNet-18 input. It uses the same CIFAKE manifests, seed, optimizer,
-split assignments, and metric definitions as the RGB baseline.
-
-Reproducible commands:
-
-```powershell
-.\.venv\Scripts\python.exe -m backend.training.fft_baseline `
-  --task cifake --manifest-dir data\metadata\cifake-image-v2 `
-  --output-dir experiments\fft-baseline\cifake-image-v2 --preflight-only
-
-.\.venv\Scripts\python.exe -m backend.training.fft_baseline `
-  --task cifake --manifest-dir data\metadata\cifake-image-v2 `
-  --output-dir experiments\fft-baseline\cifake-image-v2 `
-  --epochs 1 --batch-size 32 --seed 42
-```
-
-Evaluation numbers are not claimed here unless they are regenerated with the
-evaluation command below from committed checkpoints. CIFAKE external-test
-data remains evaluation-only.
-
-### Phase 6 --- RGB + FFT fusion
-
-**Status: implemented for the CIFAKE task as a separate one-epoch CPU
-baseline; not completed for the blocked face-manipulation task.**
-
-The fusion model uses two ResNet-18 branches. One receives the normalized
-224 x 224 RGB image and the other receives the deterministic FFT tensor from
-Phase 5. Their 512-dimensional features are concatenated and passed to a
-two-class linear head. A shared horizontal-flip decision keeps the two views
-aligned during training.
-
-```powershell
-.\.venv\Scripts\python.exe -m backend.training.fusion_baseline `
-  --task cifake --manifest-dir data\metadata\cifake-image-v2 `
-  --output-dir experiments\fusion-baseline\cifake-image-v2 --preflight-only
-
-.\.venv\Scripts\python.exe -m backend.training.fusion_baseline `
-  --task cifake --manifest-dir data\metadata\cifake-image-v2 `
-  --output-dir experiments\fusion-baseline\cifake-image-v2 `
-  --epochs 1 --batch-size 32 --seed 42
-```
-
-Artifacts and comparisons are written under
-`experiments\fusion-baseline\cifake-image-v2`. No accuracy claim is made
-without a committed report produced by the evaluation command. The fusion
-model is not connected to FastAPI.
-
-### Phase 7 --- Optional DWT extension
-
-**Status: optional future research.**
-
--   Add wavelet decomposition with PyWavelets.
--   Visualize approximation/detail subbands.
--   Test whether DWT contributes beyond RGB + FFT.
-
-### Phase 8 --- Evaluation and robustness
-
-**Status: implemented as a checkpoint-backed evaluation command.**
-
-```powershell
-.\.venv\Scripts\python.exe -m backend.training.evaluate `
-  --eval-only --model rgb `
-  --checkpoint experiments\rgb-baseline\cifake-image-v2\cifake-rgb-resnet18-best.pt `
-  --manifest-dir data\metadata\cifake-image-v2 `
-  --fft-input upsampled
-```
-
-The command reports point metrics, bootstrap 95% intervals, a mean/std pixel
-logistic baseline, and JPEG/resize/blur/noise robustness results. Test sets
-under 200 images are explicitly marked as not statistically meaningful.
-
--   Report accuracy, precision, recall, F1, ROC-AUC, and confusion
-    matrix.
--   Test compression, resizing, blur, and other image transformations.
--   Evaluate external datasets where access terms permit.
--   Report results and limitations honestly.
-
-### Phase 9 --- Real model/API/frontend integration
-
-**Status: implemented with model inference and updated schemas.**
-
--   Load a verified model checkpoint.
--   Connect inference to the image-analysis endpoint.
--   Return actual scores and model metadata.
--   Provide FFT visualizations from the validated image.
--   Replace demo data with real API responses in API mode.
--   Test the full upload-to-result workflow.
-
-### Phase 10 --- Final validation and documentation
-
-**Status: planned.**
-
--   Run backend/frontend tests and the production build.
--   Verify upload, errors, inference, and report generation.
--   Document model version, actual evaluation results, limitations, and
-    reproduction steps.
-
-## Dataset and data-leakage strategy
-
-Potential sources such as FaceForensics++ and Celeb-DF originate as
-video datasets. They may be used only if their access terms permit it
-and still-image samples are prepared offline. The web application
-remains image-only.
-
--   FaceForensics++: use the dataset's official distribution channel and record
-    its licence and access terms in `dataset-source.json`.
--   Celeb-DF: https://github.com/yuezunli/celeb-deepfakeforensics
--   DFDC: https://www.kaggle.com/c/deepfake-detection-challenge
-
-Before use, check dataset license, access rules, and permitted use. Do
-not commit restricted datasets.
-
-Leakage-prevention rules: - Split source images before creating derived
-variants. - Keep frames from the same source video in the same split if
-video-derived samples are used. - Where possible, isolate identities and
-manipulation sources. - Keep the test set untouched until final
-evaluation. - Record source IDs, labels, preprocessing version, and
-split assignment. - Detect duplicates or near-duplicates where
-practical.
-
-## Evaluation plan
-
-  Experiment                            Status
-  ------------------------------------- ----------
-  RGB-only                              Planned
-  FFT-only                              Planned
-  RGB + FFT fusion                      Planned
-  RGB + FFT + optional DWT              Optional
-  Robustness to image transformations   Planned
-
-Do not populate metrics until experiments have run.
-
-  Model         Accuracy   Precision   Recall    F1   ROC-AUC Notes
-  ----------- ---------- ----------- -------- ----- --------- ------------------
-  RGB-only           ---         ---      ---   ---       --- Not yet reported
-  FFT-only           ---         ---      ---   ---       --- Not yet reported
-  RGB + FFT          ---         ---      ---   ---       --- Not yet reported
-
-## Frontend and API contract
-
-The current backend contract is verified and image-only:
-
--   `GET /health` --- reports API availability and actual model status.
--   `POST /api/v1/analyze` --- accepts one image as multipart form data
-    using the field name `file`.
--   `POST /predict` --- deprecated compatibility alias for
-    `/api/v1/analyze`.
-
-The current response always distinguishes diagnostics from inference:
-`status` is `diagnostic_complete`, `inference_available` is `false`, and
-`prediction`, `score`, and `model_version` are `null`. FFT, DWT, ELA, and
-face-crop outputs are diagnostic visualizations and are not a deepfake
-classification. The API rejects empty, corrupt, unsupported, oversized, and
-dimensionally unsafe images. Uploaded originals are processed in memory and
-are not stored by default.
-
-Possible future fields include `analysis_id`, `filename`, `status`,
-`prediction`, `score`, `score_type`, `checkpoint_task`, `label_semantics`,
-`domain_warning`, `model_version`,
-`processing_time_ms`, `branches.rgb`, `branches.fft`, `branches.fusion`,
-`visualizations.fft_spectrum_url`, `created_at`, and `message`.
-
-Use `null` or omit unavailable fields. Do not label a raw diagnostic value as a calibrated probability unless
-calibration has been evaluated.
-
-Example frontend environment:
-
-``` env
-VITE_DEMO_MODE=true
-VITE_API_BASE_URL=http://localhost:8000
-```
-
-must be visibly labeled.
-
-### Backend Integration & Diagnostic Scope
-
-When running the frontend against the live Python FastAPI backend:
-
-1. **Environment Variables**:
-   In `frontend/.env`:
-   ```env
-   VITE_DEMO_MODE=false
-   VITE_API_BASE_URL=http://localhost:8000
-   VITE_ENABLE_AUTH=true
-   VITE_APP_NAME="ImageForensics AI"
-   VITE_GOOGLE_CLIENT_ID=YOUR_GOOGLE_OAUTH_WEB_CLIENT_ID
-   ```
-   Set the matching `GOOGLE_OAUTH_CLIENT_ID` in the backend, along with
-   `AUTH_JWT_SECRET`, `AUTH_JWT_ISSUER`, and `AUTH_JWT_AUDIENCE`. Configure
-   the OAuth web client with your frontend origin; never expose the JWT
-   signing secret in frontend environment variables.
-
-2. **Start the FastAPI Backend**:
-   From the repository root with virtual environment activated:
-   ```powershell
-   python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
-   ```
-   Check health at `http://127.0.0.1:8000/health` and OpenAPI docs at `http://127.0.0.1:8000/docs`.
-
-3. **Diagnostic-Only Scope**:
-   > **Note on Model Output**: In this phase, the `/api/v1/analyze` endpoint produces **raw diagnostic feature decompositions** (face crop, 2D Fourier FFT magnitude spectrum, 4-quadrant Haar wavelet DWT subbands, spatial ELA heatmap, and radial spectral energy decay profiles). **No deepfake classification verdict or model confidence score is computed.** The frontend explicitly displays a **Diagnostic Only** badge, shows the diagnostic disclaimer banner, and suppresses classifier score cards.
-
-## Installation and run commands
-
-Commands are examples; verify them against the actual repository before
-claiming they work.
-
-### Python environment (Windows PowerShell)
-
-``` powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-```
-
-Install the root dependency file:
-
-``` powershell
 python -m pip install -r requirements.txt
 ```
 
-### Run backend
+Add the PyTorch build for your machine (CUDA or CPU) from
+https://pytorch.org/get-started/locally/.
 
-Use the import path that matches the real layout. If
-`backend/app/main.py` defines `app` and the repository root is the
-working directory:
+### 3. Local services
 
-``` powershell
-python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
+Pick one stack, not both (they bind different host ports so they can
+coexist, but you only need one set of managed services):
+
+```powershell
+# Dev-only stack: PostgreSQL on 5433, MinIO on 9100 (API) / 9101 (console)
+docker compose -f docker-compose.dev.yml up -d postgres minio minio-init
+
+# Legacy stack: PostgreSQL 5432, Redis 6379, MinIO 9000/9001 (fixed dev credentials)
+docker compose -f docker-compose.yml up -d
 ```
 
-If implemented, test `http://127.0.0.1:8000/health` and inspect
-`http://127.0.0.1:8000/docs`.
+### 4. Database migrations and model registration
 
-### Run frontend
+```powershell
+# Apply schema migrations (owner role; use MIGRATION_DATABASE_URL if set)
+cd backend; python -m alembic upgrade head; cd ..
 
-``` powershell
+# Register the checkpoints configured in .env so persistence can link results
+# to model versions (owner role)
+python scripts/register_model_versions.py
+```
+
+### 5. Configure environment
+
+Copy the template and fill in real values:
+
+```powershell
+copy .env.example .env
+```
+
+See [Configuration (.env)](#configuration-env) for the full variable list,
+including the six checkpoint paths.
+
+### 6. Run the backend
+
+From the repository root, with the venv activated:
+
+```powershell
+python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+```
+
+- Health: `http://127.0.0.1:8000/health`
+- OpenAPI docs: `http://127.0.0.1:8000/docs`
+
+### 7. Run the frontend
+
+```powershell
 cd frontend
+copy .env.example .env   # then set VITE_API_BASE_URL and auth variables
 npm install
-npm run dev
+npm run dev              # http://localhost:5173
 ```
 
-### Tests and build
+Production build: `npm run build`.
 
-Run scripts defined by the actual project configuration, for example:
+## Configuration (.env)
 
-``` powershell
+The complete template lives in [.env.example](.env.example) (placeholders
+only). Highlights:
+
+| Group | Variables |
+|---|---|
+| Environment | `APP_ENV` (`dev`/`staging`/`prod`) |
+| Auth | `AUTH_JWT_SECRET`, `AUTH_JWT_ISSUER`, `AUTH_JWT_AUDIENCE`, `GOOGLE_OAUTH_CLIENT_ID`, `ALLOWED_FRONTEND_ORIGINS` |
+| PostgreSQL | `DATABASE_URL`, `DATABASE_SSL_MODE`, `DATABASE_POOLED_ENDPOINT`, `MIGRATION_DATABASE_URL`, pool settings |
+| Redis | `REDIS_URL`, `REDIS_CACHE_TTL`, `REDIS_MAX_CONNECTIONS` |
+| S3 / MinIO | `S3_ENABLED`, `S3_ENDPOINT_URL`, `S3_BUCKET_NAME`, `S3_REGION`, `S3_ACCESS_KEY_ID`/`S3_SECRET_ACCESS_KEY`, `S3_SSE_KMS_KEY_ID`, `S3_PRESIGNED_URL_SECONDS` |
+| File storage | `FILE_STORAGE_TYPE` (`s3`/`local`/`hybrid`), `LOCAL_STORAGE_PATH` |
+| Retention | `METADATA_RETENTION_DAYS`, `PERSISTENCE_ENABLED`, `RETAIN_UPLOADS_DEFAULT` |
+| Upload limits | `MAX_UPLOAD_BYTES`, `MAX_IMAGE_WIDTH/HEIGHT/PIXELS` |
+| **Model checkpoints** | `AI_RGB/FFT/FUSION_MODEL_CHECKPOINT_PATH`, `DEEPFAKE_RGB/FFT/FUSION_MODEL_CHECKPOINT_PATH`, `MODEL_CHECKPOINT_PATH`, `MODEL_VERSION`, `DEFAULT_DETECTION_TASK` |
+| R2 dataset store | `R2_ENABLED` (default `false`) + R2 variables |
+
+Notes:
+
+- The dev `.env` is loaded only when `APP_ENV` is `dev` or unset. In
+  staging/production credentials come from process environment injection
+  (secret manager), not the file.
+- Never put real credentials in `.env.example` or commit `.env`.
+
+## Databases and storage layer
+
+The project implements a **three-tier hybrid storage architecture** for production-grade operation:
+
+```mermaid
+flowchart TD
+    A[FastAPI Application] --> B[PostgreSQL (structured data)]
+    A --> C[Redis (cache & rate limiting)]
+    A --> D[S3/MinIO (object storage)]
+    A --> E[Local Filesystem (dev fallback)]
+```
+
+### 1. PostgreSQL – structured data & analytics
+
+**Role-based security model:**
+- `deepfake_owner`: owns schema, runs migrations, registers model versions (`scripts/register_model_versions.py`)
+- `deepfake_app`: application runtime role; minimal DML grants only (no DDL)
+
+**Tables (`backend/app/db/models.py`):**
+- `model_versions` – registered checkpoint metadata (ID, task, contract, calibration info)
+- `analyses` – owner-scoped analysis records (predictions, scores, metadata)
+- `artifacts` – forensic visualization artifacts (FFT/DWT/ELA/face crops)
+- `audit_log` – append-only audit trail (row-level triggers block updates/deletes)
+
+**Key features:**
+- Async SQLAlchemy 2.0 + `asyncpg` with connection pooling
+- Alembic migrations (`backend/migrations/`)
+- Keyset pagination on history endpoints (`/api/v1/analyses?cursor=...`)
+- Row-level security via owner-scoping (`WHERE owner_id = $1`)
+- TLS mode configurable per environment (`verify-full` for cloud, `disable` for local)
+
+### 2. Redis – real-time caching & rate limiting
+
+**Two independent limiters:**
+1. **FastAPI-level rate limiting** (SlowAPI) – 10 uploads/minute per IP
+2. **Redis-backed atomic rate limiter** – distributed, fault-tolerant with in-memory fallback
+
+**Cache usage:**
+- Result caching (TTL configurable, default 3600s)
+- Session management
+- Metrics aggregation (in progress)
+
+**Security:** Production environments require `rediss://` (TLS); local dev uses `redis://`.
+
+### 3. S3/MinIO – object storage
+
+**Provider flexibility:**
+- **AWS S3 with IAM roles** – role-based access (no static keys)
+- **S3-compatible providers** (Cloudflare R2, MinIO) – endpoint + static keys
+- **Local MinIO stack** – Docker Compose dev configuration
+
+**Features:**
+- Server-side encryption (AES256 or SSE-KMS)
+- Presigned URLs with owner-checking for artifact retrieval
+- Bucket-level lifecycle policies (outside application scope)
+- Separate public endpoint for signing URLs (`S3_PUBLIC_ENDPOINT_URL`)
+
+### 4. Local filesystem – development fallback
+
+When `FILE_STORAGE_TYPE=local` or `hybrid`:
+- Uploads stored in `LOCAL_STORAGE_PATH` (default: `./data/uploads`)
+- Rejected outside dev mode (`APP_ENV=dev` only)
+- Useful for testing without cloud dependencies
+
+### Implementation notes:
+
+- **Environment-driven configuration:** `APP_ENV` determines credential loading (dev = `.env`, staging/prod = secret manager injection)
+- **Pooled endpoints:** Supabase/Neon/RDS Proxy require `DATABASE_POOLED_ENDPOINT=true` with asyncpg prepared-statement flags
+- **Migration workflow:** Owner role runs `alembic upgrade head`; application role cannot modify schema
+- **Model registration:** Checkpoints must be registered via `register_model_versions.py` before persistence can link results to versions
+- **Audit integrity:** `audit_log` has row-level triggers (`trg_audit_log_append_only`) that block updates/deletes regardless of grants
+
+See [`docs/cloud_configuration.md`](docs/cloud_configuration.md) for complete deployment guidance and [`HYBRID_ARCHITECTURE_IMPLEMENTATION.md`](HYBRID_ARCHITECTURE_IMPLEMENTATION.md) for architecture details.
+
+## API reference
+
+All analysis endpoints run under the same app; analysis uploads are rate
+limited (10/minute per IP).
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | API availability, mode, version, and live dependency/model status |
+| `POST` | `/api/v1/analyze` | Analyze one image (multipart field `file`). Optional `?task=` query param to select the detection task |
+| `POST` | `/predict` | **Deprecated** compatibility alias for `/api/v1/analyze` |
+| `POST` | `/api/v1/auth/google` | Exchange a verified Google ID token for a short-lived API JWT |
+| `GET` | `/api/v1/analyses` | Owner-scoped history, keyset pagination (`limit`, `cursor`, `verdict`) |
+| `GET` | `/api/v1/analyses/{analysis_id}` | One saved analysis (owner only) |
+| `GET` | `/api/v1/analyses/{analysis_id}/artifacts/{artifact_id}/presigned-url` | Short-lived owner-checked URL for a stored artifact |
+| `DELETE` | `/api/v1/analyses/{analysis_id}` | Delete one owner-scoped record |
+
+`POST /api/v1/analyze` response includes:
+
+- `status` — `inference_complete` when a checkpoint ran, `diagnostic_complete`
+  when it did not
+- `inference_available`, `prediction`, `score`, `model_version`
+- per-task blocks (`ai_detection`, `deepfake_detection`) with verdict,
+  scores, and `model_agreement`
+- diagnostic visualizations: FFT spectrum, DWT, ELA, face-crop, spectral
+  profile
+- `uncertainty` band and in-domain/domain warnings
+
+Unavailable branches are reported as such (`null`), never fabricated.
+Uploaded originals are processed in memory and are persisted only when
+persistence/retention is enabled and the request asks for it.
+
+## Authentication
+
+- **Demo mode** (frontend `VITE_DEMO_MODE=true`) uses local prototype
+  sign-in with clearly labeled demo data.
+- **Live mode** uses Google sign-in: the frontend obtains a Google ID token,
+  `POST /api/v1/auth/google` verifies it against `GOOGLE_OAUTH_CLIENT_ID` and
+  issues a short-lived HS256 API bearer token signed with `AUTH_JWT_SECRET`.
+  History endpoints are owner-scoped; a verified `admin` role grants
+  cross-owner read access. There is no header-based identity and no
+  development authentication bypass.
+
+## Frontend
+
+The React dashboard (dark forensic theme) renders the analysis workflow:
+
+- Home, upload/analyze, results, history, and methodology pages
+- Single-image upload with client validation (10 MB cap, strict
+  MIME/extension/decode checks)
+- Multi-branch forensic visualizations: FFT magnitude spectrum, Haar DWT
+  subbands, ELA heatmap, radial spectral-energy profiles
+- Demo vs. live API modes (see `frontend/.env.example`); demo data is
+  always visibly labeled
+- Owner-scoped server history with presigned artifact retrieval; legacy
+  `localStorage` records stay read-only and are not imported
+
+Full frontend documentation: [`frontend/README.md`](frontend/README.md).
+
+## Training, retraining, and evaluation
+
+Training modules live in `backend/training/`; each pipeline validates its
+manifest (group-leakage, missing images, duplicates) before touching a
+checkpoint.
+
+```powershell
+# RGB baseline
+.\.venv\Scripts\python.exe -m backend.training.rgb_baseline `
+  --task <task> --manifest-dir <manifest-dir> --output-dir <out-dir> `
+  --epochs 5 --batch-size 16 --seed 42
+
+# FFT baseline
+.\.venv\Scripts\python.exe -m backend.training.fft_baseline `
+  --task <task> --manifest-dir <manifest-dir> --output-dir <out-dir> `
+  --epochs 5 --batch-size 16 --seed 42
+
+# RGB + FFT fusion
+.\.venv\Scripts\python.exe -m backend.training.fusion_baseline `
+  --task <task> --manifest-dir <manifest-dir> --output-dir <out-dir> `
+  --epochs 5 --batch-size 16 --seed 42
+
+# Evaluate a checkpoint (point metrics + bootstrap intervals + robustness)
+.\.venv\Scripts\python.exe -m backend.training.evaluate `
+  --eval-only --model rgb `
+  --checkpoint <path-to-*.pt> --manifest-dir <manifest-dir>
+```
+
+Run each pipeline with `--preflight-only` first to validate the dataset
+without training. The FaceForensics++ retraining workflow (dataset layout,
+splits, expected results, and caveats) is documented in
+[`RETRAINING_GUIDE.md`](RETRAINING_GUIDE.md). Bulk local training and
+GPU-benchmark helpers live in `scripts/` (`train_all_models_local_gpu.py`,
+`gpu_benchmark.py`, `check_gpu_env.py`).
+
+## Testing
+
+```powershell
+# Backend (root tests/ + backend tests)
 python -m pytest -q
-npm test
-npm run build
+
+# Frontend
+cd frontend
+npm test            # Vitest + React Testing Library
+npm run build       # production build
 ```
 
-Do not claim a command passed unless it was executed. If a script is not
-configured, document that fact.
+A passing API test does not establish model accuracy, and a passing frontend
+build does not prove the backend or models work — record exact commands,
+dependency versions, and dataset/split identifiers with every result.
 
-## Testing and reproducibility
+## Datasets and data-leakage strategy
 
-Record exact commands, dependency versions, test results, dataset/split
-identifiers, preprocessing version, model configuration, checkpoint
-version, and evaluation metrics where applicable.
+Trained datasets used in the 2026 Kaggle experiments:
 
-A passing API test does not establish model accuracy. A successful
-frontend build does not prove that the backend or model works.
+- **AI-generated (AI-to-human):** real human images vs. AI-generated images.
+- **Deepfake-2026:** face-manipulation frames vs. authentic frames.
+- **CIFAKE** (earlier baselines) and **FaceForensics++** (limited C23 export,
+  1,140 frames) — see `RETRAINING_GUIDE.md`.
+
+Leakage-prevention rules:
+
+- Split by source image before creating derived variants
+- Keep frames from the same source video in the same split
+- Isolate identities and manipulation sources where possible
+- Hold test sets untouched until final evaluation; external test sets
+  (`external_datasets/`) are never used for training or model selection
+- Record source IDs, labels, preprocessing version, and split assignment
+- Detect duplicates and near-duplicates where practical
+
+Check each dataset's license and access terms before use; do not commit
+restricted datasets.
 
 ## Limitations and responsible use
 
--   Predictions are not proof of authenticity or manipulation.
--   False positives and false negatives are possible.
--   Compression, resizing, sharpening, and camera pipelines affect
-    frequency features.
--   Generalization to unseen manipulation methods must be evaluated.
--   Dataset biases can affect results.
--   Uploaded images should not be retained longer than necessary.
--   Backend validation is required even when frontend validation exists.
--   Do not use this experimental system as the sole basis for
-    high-stakes accusations.
+- Predictions are not proof of authenticity or manipulation
+- False positives and false negatives are possible; scores are
+  uncalibrated unless the checkpoint metadata says otherwise
+- Compression, resizing, sharpening, and camera pipelines affect frequency
+  features and can shift verdicts
+- Generalization to unseen manipulation methods must be evaluated separately
+- Small test sets (noted above) are not statistically meaningful
+- The FaceForensics++ limited export has known limitations (C23-only,
+  small size, prior sub-50% accuracy on some variants)
+- Do not use this experimental system as the sole basis for high-stakes
+  accusations. Uploaded images should not be retained longer than necessary,
+  and backend validation is required even when frontend validation exists.
 
 ## Troubleshooting
 
--   **Frontend cannot reach API:** check API URL, backend process, and
-    CORS origins.
--   **Image rejected:** check actual format, size, dimensions, and
-    configured limits.
--   **Inference unavailable:** verify a trained checkpoint exists and
-    loads; do not replace the missing model with fake results.
--   **CUDA unavailable:** check PyTorch build and driver compatibility;
-    use CPU for small tests.
--   **Out-of-memory:** reduce batch size and avoid unnecessary image
-    buffering.
--   **Tests fail:** reproduce and fix the failure before marking the
-    feature complete.
+| Symptom | Check |
+|---|---|
+| Frontend cannot reach the API | API base URL, backend process, CORS origins (`ALLOWED_FRONTEND_ORIGINS`) |
+| Image rejected | Format, size, dimension, and pixel limits vs. `MAX_*` settings |
+| Inference unavailable / `diagnostic_complete` | A checkpoint is missing or failed to load — verify the `.pt` file exists and loads; never substitute a fake result |
+| Checkpoint task mismatch error | The checkpoint's declared task differs from its registry entry; fix the env var or retrain |
+| CUDA unavailable | PyTorch build and driver compatibility; use CPU for small tests |
+| Out of memory | Reduce batch size, avoid unnecessary image buffering |
+| Tests fail on 429 | The autouse fixture in `tests/conftest.py` resets rate limiters; ensure you are running the full suite |
+| Migration/registration fails | Owner role credentials, `MIGRATION_DATABASE_URL`, and TLS mode for managed databases |
 
-## Next implementation step
-
-Phase A backend hardening and diagnostic-only API behavior are implemented
-and tested. Phase 3 image dataset validation and preprocessing are also
-implemented and tested. The next step is Phase 4: define and implement an RGB baseline
-only after a permitted dataset has been prepared and its manifests
-reviewed. Do not claim detector accuracy before a real training run.
-
-Cloudflare R2 has a separate read-only verification command:
+The Cloudflare R2 dataset/artifact store is disconnected from user-image
+handling unless `R2_ENABLED=true`. Read-only verification command:
 
 ```powershell
 .\.venv\Scripts\python.exe -m backend.app.r2_verify
 ```
 
-It requires `R2_ENABLED=true`, validates the endpoint and required variables,
-checks bucket reachability, and lists no more than 20 names per dataset
-prefix. It performs no write or delete operation.
+## Documentation map
 
-The project's current research direction is single-image detection using
-RGB and FFT features, with optional DWT after the core baselines. Video
-inference and temporal modeling are not part of the current plan.
+| Document | Contents |
+|---|---|
+| [`backend/README.md`](backend/README.md) | Backend quickstart, dataset preparation, test commands |
+| [`frontend/README.md`](frontend/README.md) | Frontend features, env setup, dev/build commands |
+| [`RETRAINING_GUIDE.md`](RETRAINING_GUIDE.md) | FaceForensics++ retraining: dataset, splits, training commands, expected results |
+| [`HYBRID_ARCHITECTURE_IMPLEMENTATION.md`](HYBRID_ARCHITECTURE_IMPLEMENTATION.md) | PostgreSQL + Redis + S3/MinIO + local storage layer |
+| [`docs/cloud_configuration.md`](docs/cloud_configuration.md) | Storage-layer env vars, TLS modes, DB roles, setup order |
+| [`docs/CLOUD_STORAGE_SETUP.md`](docs/CLOUD_STORAGE_SETUP.md) | Cloud storage provider walkthroughs |
+| [`RETRAINING_SETUP_COMPLETE.md`](RETRAINING_SETUP_COMPLETE.md) | Retraining setup audit |
+| [`STORAGE_LAYER_AUDIT.md`](STORAGE_LAYER_AUDIT.md) / [`reports/`](reports/) | Storage audits and validation reports |
+
+---
+
+*This repository is an educational research project. Nothing here is legal
+advice, and a positive detection result is a hypothesis to investigate, not
+a verdict.*
