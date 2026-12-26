@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive \
     MODEL_DIR=/opt/models \
-    APP_ENV=prod
+    APP_ENV=dev
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
