@@ -1,0 +1,39 @@
+# Render Blueprint: one Docker web service serves the built frontend and API.
+# Configure the S3 values in the Render dashboard before the first deploy.
+services:
+  - type: web
+    name: deepfake-detector
+    env: docker
+    plan: standard
+    region: oregon
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: prod
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: PERSISTENCE_ENABLED
+        value: "false"
+      - key: FILE_STORAGE_TYPE
+        value: s3
+      - key: S3_ENABLED
+        value: "true"
+      - key: S3_BUCKET_NAME
+        sync: false
+      - key: S3_REGION
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: DEFAULT_DETECTION_TASK
+        value: face_manipulation
+      - key: MODEL_CHECKPOINT_PATH
+        sync: false
+      - key: DEEPFAKE_RGB_MODEL_CHECKPOINT_PATH
+        sync: false
+      - key: MODEL_VERSION
+        value: deepfake-render

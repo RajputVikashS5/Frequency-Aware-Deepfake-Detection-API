@@ -8,8 +8,8 @@ export const appConfig = {
   // Demo Mode flag: Defaults to true unless explicitly disabled in .env
   isDemoMode: import.meta.env.VITE_DEMO_MODE !== 'false',
 
-  // Base URL for the FastAPI backend
-  apiBaseUrl: import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000',
+  // Empty by default so the API uses the current origin in production.
+  apiBaseUrl: import.meta.env.VITE_API_BASE_URL || '',
   googleClientId: import.meta.env.VITE_GOOGLE_CLIENT_ID || '',
 
   // Feature toggles (support both naming conventions)

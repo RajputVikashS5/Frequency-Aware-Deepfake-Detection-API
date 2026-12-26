@@ -64,11 +64,14 @@ When connecting the frontend to the backend:
 Create `frontend/.env`:
 ```env
 VITE_DEMO_MODE=false
-VITE_API_BASE_URL=http://localhost:8000
 VITE_ENABLE_AUTH=true
 VITE_APP_NAME="ImageForensics AI"
 VITE_GOOGLE_CLIENT_ID=YOUR_GOOGLE_OAUTH_WEB_CLIENT_ID
 ```
+
+The Vite development server proxies API requests to `http://127.0.0.1:8000`.
+Leave `VITE_API_BASE_URL` unset to use the current origin; production serves
+the frontend and API from the same Render service.
 
 Create a Google OAuth 2.0 Web client in Google Cloud Console and add your frontend origin (for local development, `http://localhost:5173`) to its authorized JavaScript origins. Set the same client ID as `VITE_GOOGLE_CLIENT_ID` in the frontend and `GOOGLE_OAUTH_CLIENT_ID` in the backend. Configure the backend's `AUTH_JWT_SECRET` (at least 32 characters), `AUTH_JWT_ISSUER`, and `AUTH_JWT_AUDIENCE`; the signing secret must remain backend-only. Google sign-in on either page creates or signs into the same Google identity and stores only the API JWT in `sessionStorage`.
 

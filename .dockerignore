@@ -1,54 +1,51 @@
-# Security: exclude secrets and dev-only files from build context
-.env
-.env.*
-!.env.example
-.env.development
-.env.staging
-.env.production
-.env.test
-*.pem
-*.key
-*.p12
-
-# Python artifacts
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-coverage.xml
-.coverage
-htmlcov/
+# Docker build context = repository root.
+# Exclude everything that isn't needed for the backend image.
 
 # Virtual environments
 .venv/
 venv/
 
-# Data and training artifacts
+# Git
+.git/
+.gitignore
+
+# Datasets, experiments, evaluation results (large, git-ignored already)
 data/
 experiments/
-evaluation_results/
 external_datasets/
-checkpoints/
-*.pt
-*.pth
-*.ckpt
-
-# IDE / editor
-.vscode/
-.idea/
-
-# Node / frontend
-frontend/node_modules/
-frontend/dist/
-
-# Notebooks
-.ipynb_checkpoints/
-
-# Logs
-*.log
+evaluation_results/
 reports/
 
-# Docker
-Dockerfile
-docker-compose*.yml
+# Frontend build output and installed dependencies
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/.cache/
+node_modules/
+
+# Local dev files
+.env
+.env.cloud
+*.local
+
+# IDE / OS
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+Thumbs.db
+Desktop.ini
+
+# Docs and reports (not needed at runtime)
+docs/
+AUDIT_FIXES.md
+IMPLEMENTATION_STEPS.md
+HYBRID_ARCHITECTURE_IMPLEMENTATION.md
+RETRAINING_GUIDE.md
+RETRAINING_SETUP_COMPLETE.md
+STORAGE_LAYER_AUDIT.md
+render.yaml
+
+# Docker compose (local only)
+docker-compose.yml
+docker-compose.dev.yml

@@ -27,6 +27,8 @@ data/faces/
 data/metadata/
 data/processed/
 data/downloads/
+data/uploads/
+data/cache/
 data/groups.csv
 checkpoints/
 experiments/
@@ -50,6 +52,9 @@ coverage.xml
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+*.egg-info/
+build/
+dist/
 reports/
 !reports/
 reports/*

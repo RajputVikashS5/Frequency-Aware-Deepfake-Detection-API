@@ -19,7 +19,7 @@ if _repo_root not in sys.path:
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -768,3 +768,26 @@ async def predict_compatibility(
         request,
         owner_id=principal.subject if principal is not None else None,
     )
+
+
+@app.get("/{frontend_path:path}", include_in_schema=False)
+async def serve_frontend(frontend_path: str):
+    frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    index_file = frontend_dist / "index.html"
+    if not index_file.is_file():
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    if frontend_path in {"api", "docs", "redoc", "openapi.json"} or frontend_path.startswith(
+        ("api/", "docs/", "redoc/")
+    ):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    requested_file = (frontend_dist / frontend_path).resolve()
+    try:
+        requested_file.relative_to(frontend_dist.resolve())
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Not Found") from None
+
+    if requested_file.is_file():
+        return FileResponse(requested_file)
+    return FileResponse(index_file)

@@ -287,6 +287,29 @@ npm run dev              # http://localhost:5173
 
 Production build: `npm run build`.
 
+### 8. Run frontend and backend together
+
+With the Python environment and Node.js/npm installed, run from the repository
+root in a POSIX shell:
+
+```sh
+sh start-backend.sh
+```
+
+The script builds the frontend and starts FastAPI on `PORT` (default `8000`).
+FastAPI serves both the app at `/` and the API on the same origin.
+
+### Deploy on Render
+
+Create a Blueprint deployment from `render.yaml`. It creates one Docker web
+service; the Docker build compiles the frontend and packages it with FastAPI.
+Before the first deploy, set `S3_BUCKET_NAME` and `S3_REGION` in the service
+environment. For S3-compatible storage, also set `S3_ENDPOINT_URL`,
+`S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY`. Add model checkpoint paths to
+enable inference; without them the service runs in diagnostic-only mode.
+Persistence and frontend authentication are disabled in this single-service
+starter configuration.
+
 ## Configuration (.env)
 
 The complete template lives in [.env.example](.env.example) (placeholders
