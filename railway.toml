@@ -1,0 +1,29 @@
+# Railway service configuration for the Deepfake Detector backend.
+# Deploy from the repository root; Railway builds the Dockerfile and serves
+# both the API and the built React frontend from a single service.
+
+[service]
+dockerfilePath = "Dockerfile"
+healthCheckPath = "/health"
+# Render sets PORT automatically; fall back to 8000 for Railway.
+startCommand = "sh /app/start-backend.sh"
+
+# Railway injects DATABASE_URL and REDIS_URL from linked services.
+# Set these via the Railway dashboard or .env:
+#   APP_ENV=prod
+#   PERSISTENCE_ENABLED=true
+#   FILE_STORAGE_TYPE=s3
+#   S3_ENABLED=true
+#   S3_BUCKET_NAME=<your-bucket>
+#   S3_REGION=auto
+#   S3_ENDPOINT_URL=<your-r2-or-s3-endpoint>
+#   S3_ACCESS_KEY_ID=<key>
+#   S3_SECRET_ACCESS_KEY=<secret>
+#   AUTH_JWT_SECRET=<32+ random chars>
+#   AUTH_JWT_ISSUER=https://<your-auth-issuer>/
+#   AUTH_JWT_AUDIENCE=spectraguard-api
+#   GOOGLE_OAUTH_CLIENT_ID=<web-client-id>
+#   ALLOWED_FRONTEND_ORIGINS=https://<your-frontend-domain>
+#   VITE_API_BASE_URL=https://<your-railway-service>.up.railway.app
+#   VITE_ENABLE_AUTH=true
+#   VITE_GOOGLE_CLIENT_ID=<web-client-id>
