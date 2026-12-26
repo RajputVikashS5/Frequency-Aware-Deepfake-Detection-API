@@ -1,4 +1,4 @@
-"""Requirements file with all dependencies for hybrid architecture."""
+# Requirements file with all dependencies for hybrid architecture.
 
 # Existing dependencies
 fastapi==0.109.0
