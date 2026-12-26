@@ -14,7 +14,8 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DEBIAN_FRONTEND=noninteractive \
-    MODEL_DIR=/opt/models
+    MODEL_DIR=/opt/models \
+    APP_ENV=prod
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
